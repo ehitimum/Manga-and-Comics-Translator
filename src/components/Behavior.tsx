@@ -57,7 +57,7 @@ export function AutoSites({ sites }: { sites: string[] }) {
   );
 }
 
-// Local translation server (server/translator): CAT-Translate-0.8B on this PC, whole sentences and a name list.
+// Local translation server (server/translator): TranslateGemma-4B on this PC, whole sentences and a name list.
 export function TranslatorServerCard({ enabled, url, glossary, update }: {
   enabled: boolean; url: string; glossary: string;
   update: (patch: { translatorServer?: boolean; translatorServerUrl?: string; glossary?: string }) => void;
@@ -67,7 +67,7 @@ export function TranslatorServerCard({ enabled, url, glossary, update }: {
       <Toggle
         checked={enabled}
         onChange={(v) => update({ translatorServer: v })}
-        label="Use the local translation server (CAT-Translate)"
+        label="Use the local translation server (TranslateGemma)"
         description="Translates whole sentences, including ones split across bubbles, with your name list. Chrome's quick translation shows first and is replaced when the server answers. Falls back to the built-in translator if the server is off."
       />
       {enabled && (
@@ -78,7 +78,7 @@ export function TranslatorServerCard({ enabled, url, glossary, update }: {
             <p className="font-semibold text-[var(--color-text)]">Start the server (needs Python 3.10 or newer)</p>
             <pre className="mt-2 overflow-x-auto rounded bg-[var(--color-bg)] p-2.5 font-mono text-[12px] leading-relaxed">{`Windows:      server\\translator\\start.ps1   (right-click > Run with PowerShell)
 macOS/Linux:  server/translator/start.sh`}</pre>
-            <p className="mt-2">First start downloads the model (528 MB). Keep the window open while you read.</p>
+            <p className="mt-2">First start downloads the model (2.5 GB). Keep the window open while you read. On a slow PC, add <span className="font-mono">--model cat</span> for a smaller, faster but weaker model (528 MB).</p>
           </div>
           <label className="block">
             <span className="text-sm font-medium text-[var(--color-text)]">Names and terms</span>

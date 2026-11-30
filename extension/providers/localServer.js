@@ -35,11 +35,11 @@ export async function testLocalServer(settings) {
   } catch (e) {
     throw new Error(`Cannot reach local server at ${url}. Start it with: cd server && uvicorn app:app --port 8001`);
   }
-  // The CAT-Translate server (server/translator) only translates text; it is not an OCR backend.
+  // The local translation server (server/translator) only translates text; it is not an OCR backend.
   if (data?.name === 'mtp-translator') {
     return {
       ok: false, serverReachable: true, translatorServer: true,
-      error: 'This is the CAT-Translate translation server, not the manga-ocr server, so it cannot read pages. ' +
+      error: 'This is the local translation server (TranslateGemma), not the manga-ocr server, so it cannot read pages. ' +
         'Use it as the translation server instead: pick Chrome Translator above, then turn on Behavior → Use the local translation server.',
     };
   }

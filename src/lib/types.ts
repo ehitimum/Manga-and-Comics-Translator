@@ -25,7 +25,7 @@ export interface ConnectionTestResult {
   modelInstalled?: boolean;
   availableModels?: string[];
   details?: Record<string, unknown>;
-  /** The address answered as the CAT-Translate server (server/translator), not the one being tested. */
+  /** The address answered as the local translation server (server/translator), not the one being tested. */
   translatorServer?: boolean;
 }
 

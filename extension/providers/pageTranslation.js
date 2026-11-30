@@ -65,7 +65,7 @@ export async function getTranslator(status = () => {}, { test = false } = {}) {
   return keepAlive(current);
 }
 
-// ---- Local translation server (server/translator, CAT-Translate-0.8B): context-aware sentences, glossary.
+// ---- Local translation server (server/translator, TranslateGemma-4B): context-aware sentences, glossary.
 let serverHealth = { url: null, ok: false, at: 0 };
 export async function serverReady(url) {
   if (serverHealth.url === url && Date.now() - serverHealth.at < 30000) return serverHealth.ok;

@@ -5,7 +5,7 @@ import { Button, StatusBadge } from './ui';
 
 export function ConnectionTester({ provider, onTranslatorServer }: {
   provider: ProviderId | 'translator';
-  /** Offered when the address turns out to be the CAT-Translate server: switch the settings over to it. */
+  /** Offered when the address turns out to be the local translation server: switch the settings over to it. */
   onTranslatorServer?: () => void;
 }) {
   const [state, setState] = useState<'idle' | 'loading' | 'ok' | 'warn' | 'err'>('idle');

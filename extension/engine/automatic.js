@@ -1,11 +1,11 @@
 import { detectBubbles, bubbleCrop } from './bubbles.js';
 import { OcrPool } from './ocr.js';
-import { extractRegions, bubbleText, japaneseCount, groupSentences, splitTranslation } from './regions.js';
+import { extractRegions, bubbleText, japaneseCount, groupSentences, splitLines } from './regions.js';
 import { coverage, isExcluded, LRU, readingOrder } from './geometry.js';
 import { chooseTranslators, getTranslator, translationQueue } from '../providers/pageTranslation.js';
 import * as accurate from './accurate.js';
 
-export const ENGINE_VERSION = 'e5';
+export const ENGINE_VERSION = 'e6';
 const pool = new OcrPool();
 const crops = new LRU(500);            // crop hash -> { text, confidence } (OCR result)
 const translations = new LRU(1000);    // Japanese text -> English
@@ -160,26 +160,31 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false } = {}
   }
   if (!alive()) return [...results.values()];
 
-  // 2. Translate. Sentences that run across nearby bubbles are joined first, then split back.
-  const groups = [...groupSentences(entries), ...extras.map(e => [e])];
+  // 2. Translate. For the translation server, a sentence that runs across nearby bubbles is sent as one text
+  // with a line per bubble, so the model sees the whole sentence and each line comes back to its own bubble.
+  const groups = [...(primary.kind === 'server' ? groupSentences(entries) : entries.map(e => [e])), ...extras.map(e => [e])];
+  const joined = g => g.map(e => e.read.text).join('\n');
   const cached = text => translations.get(primary.kind + ':' + text);
   if (fast) { // instant per-bubble pass while the local server works on whole sentences
     const quick = translationQueue(fast, (item, en) => { if (!results.has(item.entry.id)) publish(item.entry, en, false); });
-    for (const g of groups) if (!cached(g.map(e => e.read.text).join(''))) for (const e of g) quick.push({ text: e.read.text, entry: e });
+    for (const g of groups) if (!cached(joined(g))) for (const e of g) quick.push({ text: e.read.text, entry: e });
     quick.drain().catch(() => {});
   }
   const failed = [];
+  const place = (group, english) => {
+    const lines = group.length === 1 ? [english] : splitLines(english, group.length);
+    if (!lines) return false;
+    group.forEach((e, k) => lines[k] ? publish(e, lines[k], !!fast) : failed.push(e));
+    return true;
+  };
   const main = translationQueue(primary, (item, english) => {
     if (!english) { failed.push(...item.group); return; }
-    translations.set(primary.kind + ':' + item.text, english);
-    const parts = splitTranslation(english, item.group.map(e => e.read.text.length));
-    item.group.forEach((e, k) => publish(e, parts[k], !!fast));
-  }, { batch: 4 });
+    if (place(item.group, english)) translations.set(primary.kind + ':' + item.text, english);
+    else for (const e of item.group) main.push({ text: e.read.text, group: [e] }); // lines merged: one by one
+  }, { batch: primary.kind === 'server' ? 1 : 4 }); // the server's answers replace the quick ones as each arrives
   for (const g of groups) {
-    const text = g.map(e => e.read.text).join('');
-    const known = cached(text);
-    if (known) splitTranslation(known, g.map(e => e.read.text.length)).forEach((part, k) => publish(g[k], part, !!fast));
-    else main.push({ text, group: g });
+    const text = joined(g), known = cached(text);
+    if (!(known && place(g, known))) main.push({ text, group: g });
   }
   await main.drain();
   // Where the server rejected its own output, fall back to the built-in translator bubble by bubble.

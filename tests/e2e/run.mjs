@@ -410,6 +410,14 @@ async function translatorSuite(x, port) {
   const full = await x.message({ action: 'overlay_state', debug: true });
   check('local server translates every bubble into English', full.items >= 4 && full.debug.every(d => d.text && !/[\u3040-\u30ff\u4e00-\u9fff]/.test(d.text)), `${full.items} overlays`);
   check('names from the glossary are used', texts.some(t => /Takeru/.test(t)) && texts.some(t => /Yui/.test(t)), JSON.stringify(texts));
+  // Sync: the sentence over the three top bubbles comes back one line per bubble, so "brother" (お兄ちゃん)
+  // must sit in the rightmost top bubble only, and the separate bottom bubble keeps its own sentence.
+  const at = (d, k) => parseFloat((d.box.match(new RegExp(`(?:^|;)\\s*${k}:\\s*([-\\d.]+)`)) || [])[1]);
+  const placed = full.debug.map(d => ({ text: d.text, left: at(d, 'left'), top: at(d, 'top') }));
+  const bottom = placed.reduce((a, b) => (b.top > a.top ? b : a), placed[0]);
+  const row = placed.filter(p => p !== bottom).sort((a, b) => b.left - a.left); // reading order: right to left
+  check('each bubble keeps its own translation', row.length === 3 && /brother/i.test(row[0].text) &&
+    !row.slice(1).some(p => /brother/i.test(p.text)) && /Takeru/.test(bottom.text), JSON.stringify(placed));
   // Its address typed into the manga-ocr "Local Server" provider must not pass as that server.
   const helper = await x.ctx.newPage();
   await helper.goto(x.sw.url().replace('background.js', 'sample.html'));

@@ -42,9 +42,10 @@ export function removeOverlaps(regions) {
 }
 
 // Does this bubble's sentence carry on into the next bubble? True after a comma, ellipsis or dash, or a
-// connective particle (…で, …けど, …から); false after closing punctuation.
+// connective (…で, …けど, …から); false after closing punctuation. Endings that often finish a line on their
+// own (ちょっと, いや, 私も, ほら, だけ) don't count.
 const CLOSING = /[。！？!?」』）)♪]$/u;
-const CONTINUING = /([、,…‥—―]|[でがはをにとてもやけばらし])$/u;
+const CONTINUING = /([、,…‥—―]|けど|けれど|から|ので|のに|たら|なら|[でがはをにてば])$/u;
 export function continues(text) {
   const t = (text || '').trim();
   return !!t && !CLOSING.test(t) && CONTINUING.test(t);
@@ -66,28 +67,14 @@ export function groupSentences(entries, { max = 3, reach = 2.5 } = {}) {
   return groups;
 }
 
-// Split one English translation back over the bubbles it came from, in proportion to each bubble's
-// Japanese length, preferring breaks after punctuation.
-export function splitTranslation(english, weights) {
-  if (weights.length < 2) return [english];
-  const words = english.split(/\s+/).filter(Boolean);
-  if (words.length < weights.length) return [english, ...weights.slice(1).map(() => '…')];
-  const total = weights.reduce((s, w) => s + w, 0);
-  const cuts = [];
-  let acc = 0, prev = 0;
-  for (let k = 0; k < weights.length - 1; k++) {
-    acc += weights[k];
-    const ideal = Math.round(words.length * acc / total);
-    let best = Math.min(Math.max(ideal, prev + 1), words.length - (weights.length - 1 - k));
-    for (let d = 0; d <= 3; d++) {
-      const hit = [best + d, best - d].find(i => i > prev && i < words.length - (weights.length - 2 - k) &&
-        /[,.;:!?…—]$/.test(words[i - 1]));
-      if (hit) { best = hit; break; }
-    }
-    cuts.push(best);
-    prev = best;
-  }
-  return [0, ...cuts].map((start, i) => words.slice(start, cuts[i] ?? words.length).join(' '));
+// A sentence over several bubbles is translated as lines, one per bubble. Returns one English line per
+// bubble ('' where that bubble failed), or null when the lines don't match up; the caller then translates
+// those bubbles one by one. Never guesses where to cut, so text can't drift into the wrong bubble.
+export function splitLines(english, count) {
+  const lines = String(english ?? '').split('\n').map(s => s.trim());
+  if (lines.length === count) return lines;
+  const filled = lines.filter(Boolean);
+  return filled.length === count ? filled : null;
 }
 
 // "タケル = Takeru" per line → { タケル: 'Takeru' }. Lines without "=" or with an empty side are ignored.

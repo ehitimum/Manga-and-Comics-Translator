@@ -29,9 +29,42 @@ class Logic(unittest.TestCase):
     def test_clean_removes_name_notes(self):
         self.assertEqual(ts.clean('Takeru-kun went ahead. (Takeru = Takeru)'), "Takeru-kun went ahead.")
 
+    def test_clean_keeps_one_line_per_bubble(self):
+        self.assertEqual(ts.clean(' "Because of my brother,"\n\n My  life began. \n'), "Because of my brother,\nMy life began.")
+
+    def test_replies_about_the_task_are_rejected(self):
+        self.assertEqual(ts.check("ッ", "Translate the following Japanese text into English."), "not a translation")
+        self.assertEqual(ts.check("ﾛｸ口", "I can't understand this text."), "not a translation")
+        self.assertEqual(ts.check("え", "Please provide the text."), "not a translation")
+        self.assertIsNone(ts.check("ごめん、できない", "I'm sorry, I can't."))  # ordinary dialogue passes
+        self.assertIsNone(ts.check("日本語で話して", "Speak in Japanese."))  # the Japanese is about Japanese
+
+    def test_lines_map_one_to_one(self):
+        seen = []
+        def generate(text, *_):
+            seen.append(text)
+            return '"Because of my brother,"\n“my life began.”'
+        self.assertEqual(ts.Translator(generate).translate("お兄ちゃんのせいで\n人生が始まった", {})["text"], "Because of my brother,\nmy life began.")
+        self.assertEqual(seen, ["「お兄ちゃんのせいで」\n「人生が始まった」"])  # one quoted line per bubble
+
+    def test_merged_lines_are_translated_one_by_one(self):
+        seen = []
+        def generate(text, *_):
+            seen.append(text)
+            return {"「やっぱりお前は」\n「バカだな」": "You're really an idiot.", "やっぱりお前は": "As I thought, you're", "バカだな": "an idiot."}[text]
+        out = ts.Translator(generate).translate("やっぱりお前は\nバカだな", {})
+        self.assertEqual(out, {"text": "As I thought, you're\nan idiot.", "ok": True})
+        self.assertEqual(seen, ["「やっぱりお前は」\n「バカだな」", "やっぱりお前は", "バカだな"])
+
+    def test_failed_line_stays_in_place(self):
+        def generate(text, *_):
+            return {"ッ": "Translate the following Japanese text into English.", "待って": "Wait!"}.get(text, "Huh")
+        out = ts.Translator(generate).translate("ッ\n待って", {})
+        self.assertEqual(out["text"], "\nWait!")  # bubble 1 empty (keeps the quick translation), bubble 2 filled
+
     def test_retry_then_reject(self):
         calls = []
-        def generate(prompt, max_tokens, penalty):
+        def generate(text, max_tokens, penalty):
             calls.append(penalty)
             return "— 私のは…" if penalty < 1.3 else "Mine..."
         t = ts.Translator(generate)
@@ -57,7 +90,7 @@ class Logic(unittest.TestCase):
 class Http(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.state = {"translator": ts.Translator(lambda prompt, *_: "EN:" + prompt.split("\n\n", 1)[1])}
+        cls.state = {"translator": ts.Translator(lambda text, *_: "EN:" + text), "model": ts.MODELS["translategemma"]}
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), ts.make_handler(cls.state))
         cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}"
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -97,7 +130,7 @@ class LoadFailure(unittest.TestCase):
     """When the model can't start, /health and /translate say why instead of 'still loading' forever."""
 
     def test_error_is_reported(self):
-        state = {"translator": None, "error": "Ollama is not running at http://127.0.0.1:11434."}
+        state = {"translator": None, "model": ts.MODELS["cat"], "error": "Ollama is not running at http://127.0.0.1:11434."}
         server = ThreadingHTTPServer(("127.0.0.1", 0), ts.make_handler(state))
         url = f"http://127.0.0.1:{server.server_address[1]}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -140,12 +173,13 @@ class Backends(unittest.TestCase):
         body = ("def llama_backend_init(): pass\n"
                 "class Llama:\n"
                 "    def __init__(self, **k): pass\n"
-                "    def create_chat_completion(self, **k): return {'choices': [{'message': {'content': 'Hello.'}}]}\n")
+                "    def tokenize(self, data, add_bos, special): assert b'<start_of_turn>' in data; return [2, 3]\n"
+                "    def create_completion(self, tokens, **k): return {'choices': [{'text': 'Hello.'}]}\n")
         self.assertIsNone(self.probe_with(body))
         self.assertIsNone(self.probe_with(body, model=Path("model.gguf")))
 
     def args(self, backend="auto"):
-        return SimpleNamespace(backend=backend, threads=1, models="unused", ollama_url=ts.OLLAMA_DEFAULT)
+        return SimpleNamespace(backend=backend, threads=1, models="unused", ollama_url=ts.OLLAMA_DEFAULT, model="translategemma")
 
     def test_auto_falls_back_to_ollama(self):
         with mock.patch.object(ts, "llamacpp_installed", return_value=True), \
@@ -154,9 +188,9 @@ class Backends(unittest.TestCase):
              mock.patch.object(ts, "ollama_backend", return_value="generate") as ollama, \
              mock.patch("builtins.print"):
             self.assertEqual(ts.choose_backend(self.args()), ("Ollama", "generate"))
-        checked.assert_called_once_with(None, 1, timeout=60)
+        checked.assert_called_once_with(None, 1, timeout=60, model="translategemma")
         download.assert_not_called()  # a llama.cpp that can't start doesn't cost a 528 MB download
-        ollama.assert_called_once_with(ts.OLLAMA_DEFAULT)
+        ollama.assert_called_once_with(ts.OLLAMA_DEFAULT, ts.MODELS["translategemma"])
 
     def test_auto_falls_back_when_loading_raises(self):
         with mock.patch.object(ts, "llamacpp_installed", return_value=True), \
@@ -211,18 +245,26 @@ class FakeOllama(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
         try:
-            gen = ts.ollama_backend(f"http://127.0.0.1:{srv.server_address[1]}")
-            self.assertEqual(gen(ts.PROMPT.format(text="こんにちは"), 40, 1.15), " Hello. ")
+            gen = ts.ollama_backend(url, ts.MODELS["cat"])
+            self.assertEqual(gen("こんにちは", 40, 1.15), " Hello. ")
+            ts.ollama_backend(url)("こんにちは", 40, 1.0)  # default: TranslateGemma
         finally:
             srv.shutdown()
-        self.assertEqual(seen[0][0], "/api/pull")
+        self.assertEqual(seen[0], ("/api/pull", {"model": "hf.co/mmnga-o/CAT-Translate-0.8b-gguf:Q4_K_M", "stream": False}))
         path, body = seen[1]
         self.assertEqual(path, "/api/generate")
         self.assertTrue(body["raw"])
         self.assertEqual(body["prompt"], "<|user|>Translate the following Japanese text into English.\n\nこんにちは</s><|assistant|>")
         self.assertEqual(body["options"]["stop"], ["</s>"])
         self.assertEqual(body["options"]["num_predict"], 40)
+        self.assertEqual(seen[2][1]["model"], "hf.co/bullerwins/translategemma-4b-it-GGUF:Q4_K_M")
+        gemma = seen[3][1]
+        self.assertEqual(gemma["model"], "hf.co/bullerwins/translategemma-4b-it-GGUF:Q4_K_M")
+        self.assertTrue(gemma["prompt"].startswith("<start_of_turn>user\nYou are a professional Japanese (ja) to English (en) translator."))
+        self.assertTrue(gemma["prompt"].endswith("into English:\n\n\nこんにちは<end_of_turn>\n<start_of_turn>model\n"))
+        self.assertEqual(gemma["options"]["stop"], ["<end_of_turn>"])
 
 
 if __name__ == "__main__":
