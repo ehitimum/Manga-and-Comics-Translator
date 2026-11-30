@@ -27,3 +27,7 @@ extension/engine/vendor/
 
 # test caches
 tests/.cache/
+
+# real-page benchmark: your pages and run results stay local (pages may be copyrighted)
+tests/real-pages/pages/
+tests/real-pages/results/

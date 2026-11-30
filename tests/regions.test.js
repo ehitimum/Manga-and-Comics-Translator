@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractRegions, bubbleText, removeOverlaps } from '../extension/engine/regions.js';
+import { extractRegions, bubbleText, removeOverlaps, cleanLine, cleanText } from '../extension/engine/regions.js';
 
 const para = (text, confidence, x0 = 0) => ({ text, confidence, bbox: { x0, y0: 0, x1: x0 + 20, y1: 40 } });
 const data = (...paragraphs) => ({ blocks: [{ paragraphs }] });
@@ -11,6 +11,49 @@ test('single-character bubbles are kept only when confident', () => {
   assert.equal(extractRegions(data(para('えっ', 60)), 55).length, 1);
   assert.equal(extractRegions(data(para('OK!', 99)), 55).length, 0);
   assert.equal(extractRegions(data(para('ありがとう', 40)), 55).length, 0);
+});
+
+test('vertical punctuation misreads and debris are cleaned up', () => {
+  assert.equal(cleanLine('お前は医者だ:::'), 'お前は医者だ……');
+  assert.equal(cleanLine('、このまま田舎に'), 'このまま田舎に');
+  assert.equal(cleanLine('じゃあ僕の<|\\'), 'じゃあ僕の');
+  assert.equal(cleanLine('見たくねーよお(~{'), '見たくねーよお〜');
+  assert.equal(cleanLine('だまって輸血-'), 'だまって輸血');
+  assert.equal(cleanText(['日本の医療を背負っていくのは君達ですリ']), '日本の医療を背負っていくのは君達です!!');
+  assert.equal(cleanText(['牛田さん川']), '牛田さん!!');
+  assert.equal(cleanText(['大丈夫だよリ=']), '大丈夫だよ!!');
+  assert.equal(cleanText(['何の関係がある', '2?']), '何の関係がある?');
+  assert.equal(cleanText(['殺人だと9']), '殺人だと?');
+  assert.equal(cleanText(['医者でしょう3.']), '医者でしょう?');
+  assert.equal(cleanText(['いけないんですか……9']), 'いけないんですか……?');
+  assert.equal(cleanLine('ではないい:…………'), 'ではないい……');
+  assert.equal(cleanText(['帰りてエエエ', '!', 'TH']), '帰りてエエエ!');
+  // Real text is left alone: katakana words ending in リ, numbers inside a sentence, Latin in a sentence.
+  assert.equal(cleanText(['ゴリゴリ']), 'ゴリゴリ');
+  assert.equal(cleanText(['一晩で8万ももらえる']), '一晩で8万ももらえる');
+  assert.equal(cleanText(['24時間以上']), '24時間以上');
+  assert.equal(cleanText(['CTを撮れ']), 'CTを撮れ');
+});
+
+const line = (text, x0, y0, w, h) => ({ text, bbox: { x0, y0, x1: x0 + w, y1: y0 + h } });
+const lines = (confidence, ...ls) => ({ blocks: [{ paragraphs: [{ text: ls.map(l => l.text).join('\n'), confidence,
+  bbox: { x0: 0, y0: 0, x1: 200, y1: 200 }, lines: ls }] }] });
+
+test('a low-confidence paragraph shaped like text is kept; debris is not', () => {
+  // Two 18 px columns of square glyphs, one character misread: Tesseract's confidence is 14.
+  const good = lines(14, line('ここのやり方は', 40, 0, 18, 140), line('彼にいてくれ', 10, 0, 19, 120));
+  assert.deepEqual(extractRegions(good, 55, { vertical: true }).map(r => r.text), ['ここのやり方は彼にいてくれ']);
+  assert.equal(extractRegions(good, 55).length, 0, 'without geometry the old threshold applies');
+  // Columns 51 and 31 px thick for 18 px text: not text.
+  assert.equal(extractRegions(lines(41, line('和vレトニ', 0, 0, 51, 60), line('|、、', 60, 0, 31, 60)), 55, { vertical: true }).length, 0);
+  // Thin columns and single glyphs read from screentone.
+  assert.equal(extractRegions(lines(12, line('うう編', 40, 0, 13, 46), line('7', 25, 0, 7, 17), line('本', 0, 0, 11, 13)), 55, { vertical: true }).length, 0);
+});
+
+test('lines much thinner than the text beside them are dropped, except !!', () => {
+  const r = extractRegions(lines(68, line('合コンしよーぜ', 60, 0, 19, 130), line('見たくねーよお', 30, 0, 18, 130),
+    line('(~{', 0, 0, 5, 40), line('!!', 0, 140, 6, 30)), 55, { vertical: true });
+  assert.equal(r[0].text, '合コンしよーぜ見たくねーよお!!');
 });
 
 test('bubble text joins vertical columns right to left', () => {

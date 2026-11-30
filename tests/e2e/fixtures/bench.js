@@ -22,7 +22,7 @@ async function run(image, options = {}) {
   let first = null;
   const results = [];
   await Promise.all(crops.map(async c => {
-    const read = bubbleText(extractRegions(await pool.recognize(c.canvas, c.vertical), 55), c.vertical);
+    const read = bubbleText(extractRegions(await pool.recognize(c.canvas, c.vertical), 55, { vertical: c.vertical }), c.vertical);
     if (read) { results.push({ ...c.bubble, ...read, runs: c.runs, furigana: c.furigana, vertical: c.vertical }); first ??= performance.now() - start; }
   }));
   t.ocr = performance.now() - s;

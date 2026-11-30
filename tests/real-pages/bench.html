@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Real-page benchmark</title>
+<script>
+  // accurate.js asks the extension for its own file URLs; here the extension folder is served at /ext/.
+  globalThis.chrome = { runtime: { getURL: p => '/ext/' + p } };
+</script>
+<script src="/ext/reader/vendor/tesseract.min.js"></script>
+<script type="module" src="/real/bench.js"></script>

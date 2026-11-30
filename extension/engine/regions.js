@@ -2,17 +2,74 @@ const japanese = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu;
 
 export const japaneseCount = text => text.match(japanese)?.length || 0;
 
-// Paragraphs from Tesseract's block output. A single character (え？, は？) is kept when the
+// ---- OCR clean-up. Tesseract reads vertical manga punctuation in predictable wrong ways (!! as リ or 川,
+// …… as :::), and picks up debris from bubble outlines and art (|, <, TH). These rules undo that.
+const CONTENT = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u;
+const contentCount = text => [...text].filter(ch => CONTENT.test(ch) && ch !== 'ー').length;
+// ASCII symbols that never appear in manga lettering as Tesseract reads it.
+const DEBRIS = /[<>|\\{}=_^`()[\]/;"]/g;
+
+// One line (column, in vertical text) of OCR output.
+export function cleanLine(text) {
+  return String(text ?? '').replace(/\s+/gu, '')
+    .replace(/~/g, '〜')
+    .replace(/[:：]{2,}|[・･]{2,}|\.{2,}|[:：]?[…‥]+[:：]?/gu, '……')
+    .replace(DEBRIS, '')
+    .replace(/^[、。，．・,.\-]+/u, '')   // no line starts with these in Japanese typesetting
+    .replace(/-+$/u, '');
+}
+
+// Lines of one paragraph → its text. A line with no Japanese keeps only its ! and ? (the "2?" of a misread
+// question mark, a stray "TH"). The end of the text gets the usual vertical-punctuation fixes.
+export function cleanText(lines) {
+  const text = lines.map(cleanLine).map(l => (contentCount(l) ? l : l.replace(/[^!?！？…]/gu, ''))).join('');
+  return text
+    .replace(/(?<=[\p{Script=Hiragana}\p{Script=Han}ー〜…!?！？])(?:リ|川|ll|ii|II)([!?！？]*)$/u, '!!$1')
+    .replace(/(?<=[\p{Script=Hiragana}…])[239]\.?([?？]?)$/u, '?');
+}
+
+// Text lines in a crop scaled to ~`glyph` px glyphs are that thick, with glyphs about as long as they are
+// thick. Debris read from outlines, hair or screentone rarely is.
+const lineShape = (line, vertical) => {
+  const w = line.bbox.x1 - line.bbox.x0, h = line.bbox.y1 - line.bbox.y0;
+  const count = [...cleanLine(line.text)].length || 1;
+  const thick = vertical ? w : h;
+  return { thick, pitch: (vertical ? h : w) / count, count };
+};
+const textLike = (shapes, glyph) => shapes.length > 0 && shapes.every(s => s.count >= 2 &&
+  s.thick >= glyph * 0.8 && s.thick <= glyph * 1.35 && s.pitch / s.thick >= 0.75 && s.pitch / s.thick <= 1.5);
+
+// Paragraphs from Tesseract's block output, cleaned. A single character (え？, は？) is kept when the
 // crop is a whole bubble and Tesseract is confident; otherwise two characters are required.
-export function extractRegions(data, minimumConfidence = 45, { singleCharConfidence = 75 } = {}) {
+// With `vertical` known (crops scaled to `glyph` px text): lines much thinner than the text beside them are
+// dropped as debris, and a low-confidence paragraph is still kept when its lines have the shape of text
+// and it is all Japanese (one misread character can pull a whole paragraph's confidence to near zero).
+export function extractRegions(data, minimumConfidence = 45, { singleCharConfidence = 75, vertical, glyph = 18 } = {}) {
+  const geometry = vertical !== undefined;
   return (data.blocks || []).flatMap(block => block.paragraphs || []).flatMap(paragraph => {
-    const text = paragraph.text.trim().replace(/\s+/gu, '');
+    let lines = paragraph.lines?.length ? paragraph.lines : [{ text: paragraph.text, bbox: paragraph.bbox }];
+    let shapes = geometry ? lines.map(l => lineShape(l, vertical)) : null;
+    if (geometry) {
+      const reference = median(shapes.filter((s, i) => contentCount(cleanLine(lines[i].text)) >= 2).map(s => s.thick));
+      const keep = lines.map((l, i) => !reference || shapes[i].thick >= reference * 0.45 || /^[!?！？]+$/u.test(cleanLine(l.text)));
+      lines = lines.filter((_, i) => keep[i]);
+      shapes = shapes.filter((_, i) => keep[i]);
+    }
+    const text = cleanText(lines.map(l => l.text));
     const { x0, y0, x1, y1 } = paragraph.bbox;
     const chars = japaneseCount(text);
+    const content = contentCount(text);
+    const rescued = geometry && content >= 4 && content >= [...text].length * 0.8 && textLike(shapes, glyph);
     if (!chars || (chars < 2 && paragraph.confidence < singleCharConfidence) ||
-        paragraph.confidence < minimumConfidence || x1 - x0 < 8 || y1 - y0 < 8) return [];
+        (paragraph.confidence < minimumConfidence && !rescued) || x1 - x0 < 8 || y1 - y0 < 8) return [];
     return [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0, text, confidence: paragraph.confidence }];
   });
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 }
 
 // Join the paragraphs of one bubble in reading order: vertical columns right to left, lines top to bottom.

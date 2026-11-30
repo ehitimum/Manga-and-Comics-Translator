@@ -14,7 +14,8 @@
     "package": "npm run build && python scripts/package.py",
     "test": "node --test tests/*.test.js",
     "test:e2e": "node tests/e2e/run.mjs",
-    "bench": "node tests/e2e/run.mjs --bench"
+    "bench": "node tests/e2e/run.mjs --bench",
+    "bench:real": "node tests/real-pages/run.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "3.8.1",

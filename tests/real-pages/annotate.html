@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Ground truth · real-page benchmark</title>
+<style>
+  :root { --line: #d0d4dc; --muted: #5b6475; --accent: #2457d6; --bad: #c62828; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: #172033; display: grid; grid-template-columns: 220px 1fr 340px; height: 100vh; }
+  aside, section { overflow: auto; }
+  #pages { border-right: 1px solid var(--line); padding: 8px; }
+  #pages button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 6px 8px; border-radius: 6px; cursor: pointer; font: inherit; }
+  #pages button.on { background: #e8eefc; }
+  #pages small { color: var(--muted); }
+  #stage { background: #8a8f99; padding: 16px; }
+  #wrap { position: relative; margin: 0 auto; width: fit-content; user-select: none; cursor: crosshair; }
+  #wrap img { display: block; }
+  .box { position: absolute; border: 2px solid var(--accent); background: rgba(36, 87, 214, .08); cursor: move; }
+  .box.sel { border-color: #ff9800; background: rgba(255, 152, 0, .15); }
+  .box.ignored { border-style: dotted; border-color: #777; }
+  .box .tag { position: absolute; left: -2px; top: -18px; font: 600 11px system-ui; background: var(--accent); color: #fff; padding: 1px 4px; white-space: nowrap; }
+  .box.sel .tag { background: #ff9800; }
+  .box .grip { position: absolute; right: -6px; bottom: -6px; width: 12px; height: 12px; background: #ff9800; cursor: nwse-resize; display: none; }
+  .box.sel .grip { display: block; }
+  .ghost { position: absolute; pointer-events: none; border: 2px dashed rgba(0, 0, 0, .55); }
+  .ghost.read { border-color: var(--bad); }
+  .ghost span { position: absolute; left: 0; bottom: -17px; font: 11px system-ui; background: var(--bad); color: #fff; padding: 0 3px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  #side { border-left: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  label.row { flex-direction: row; align-items: center; gap: 6px; color: #172033; font-size: 14px; }
+  input[type=text], textarea, select { font: 16px/1.4 system-ui, "Noto Sans JP", "Yu Gothic", sans-serif; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
+  textarea { min-height: 90px; resize: vertical; }
+  .buttons { display: flex; gap: 6px; flex-wrap: wrap; }
+  .buttons button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  .buttons button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  #regions { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  #regions li { padding: 5px 4px; border-bottom: 1px solid var(--line); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #regions li.on { background: #fff3e0; }
+  #status { color: var(--muted); font-size: 12px; min-height: 1.2em; }
+  .help { color: var(--muted); font-size: 12px; }
+  [hidden] { display: none !important; }
+</style>
+<aside id="pages"></aside>
+<section id="stage"><div id="wrap"><img id="img" alt="" draggable="false"></div></section>
+<aside id="side">
+  <div class="buttons">
+    <button class="primary" id="save">Save (Ctrl+S)</button>
+    <button id="draft" title="Add the regions the engine reads that are not boxed yet">Add engine reads</button>
+  </div>
+  <label class="row"><input type="checkbox" id="verified"> Verified: every text region is boxed and its text is correct</label>
+  <label class="row"><input type="checkbox" id="ghosts" checked> Show the last benchmark run (dashed)</label>
+  <label>Zoom <select id="zoom"><option value="fit">Fit width</option><option value="0.5">50%</option><option value="1">100%</option></select></label>
+  <div id="editor" hidden>
+    <label>Text of the selected region (as printed; line breaks don't matter)<textarea id="text" lang="ja"></textarea></label>
+    <label>Kind <select id="kind"><option value="bubble">Speech bubble</option><option value="narration">Narration / caption box</option><option value="art">Text on the art (signs, notes)</option><option value="sfx">Sound effect (not scored)</option></select></label>
+    <label class="row"><input type="checkbox" id="ignore"> Ignore (not scored, and reading it is no error)</label>
+    <div class="buttons"><button id="delete">Delete region</button></div>
+  </div>
+  <label>Tags (comma separated, e.g. vertical, furigana, grey-bubbles, webtoon)<input type="text" id="tags"></label>
+  <label>Source<input type="text" id="source"></label>
+  <label>Licence / permission<input type="text" id="licence"></label>
+  <div id="status"></div>
+  <ul id="regions"></ul>
+  <p class="help">Drag on the page to box a region; drag a box to move it, its corner to resize. Box the whole bubble (or the whole text block outside bubbles). Delete removes the selected box.</p>
+</aside>
+<script type="module">
+const $ = id => document.getElementById(id);
+const img = $('img'), wrap = $('wrap');
+let pages = [], page = null, truth = null, sel = -1, scale = 1, dirty = false;
+
+const status = t => { $('status').textContent = t; };
+const blank = () => ({ verified: false, source: '', licence: '', tags: [], regions: [] });
+
+async function loadPages(keep) {
+  pages = await (await fetch('/api/pages')).json();
+  const list = $('pages');
+  list.replaceChildren(...pages.map(p => {
+    const b = document.createElement('button');
+    const state = !p.truth ? 'no ground truth' : p.truth.verified === false ? `draft · ${p.truth.regions.length}` : `verified · ${p.truth.regions.length}`;
+    b.innerHTML = `${p.name}<br><small>${state}</small>`;
+    b.className = p.name === keep ? 'on' : '';
+    b.onclick = () => open(p.name);
+    return b;
+  }));
+  if (!pages.length) status('No images in tests/real-pages/pages yet.');
+}
+
+async function open(name) {
+  if (dirty && !confirm('Discard unsaved changes?')) return;
+  page = pages.find(p => p.name === name);
+  truth = structuredClone(page.truth || blank());
+  sel = -1; dirty = false;
+  [...$('pages').children].forEach((b, i) => b.classList.toggle('on', pages[i].name === name));
+  img.src = '/pages/' + encodeURIComponent(page.file);
+  await img.decode().catch(() => {});
+  $('verified').checked = truth.verified !== false;
+  $('tags').value = (truth.tags || []).join(', ');
+  $('source').value = truth.source || '';
+  $('licence').value = truth.licence || '';
+  layout();
+  status(`${img.naturalWidth} × ${img.naturalHeight} px`);
+}
+
+function layout() {
+  if (!page) return;
+  const z = $('zoom').value;
+  const width = z === 'fit' ? Math.min(img.naturalWidth, $('stage').clientWidth - 32) : img.naturalWidth * Number(z);
+  img.style.width = width + 'px';
+  scale = width / img.naturalWidth;
+  draw();
+}
+
+function place(el, r) {
+  Object.assign(el.style, { left: r.x * scale + 'px', top: r.y * scale + 'px', width: r.w * scale + 'px', height: r.h * scale + 'px' });
+}
+
+function draw() {
+  wrap.querySelectorAll('.box, .ghost').forEach(e => e.remove());
+  if ($('ghosts').checked && page?.last) {
+    for (const c of page.last.candidates) { const g = document.createElement('div'); g.className = 'ghost'; place(g, c); wrap.append(g); }
+    for (const f of page.last.found) {
+      const g = document.createElement('div'); g.className = 'ghost read'; place(g, f);
+      const s = document.createElement('span'); s.textContent = f.text; g.append(s); wrap.append(g);
+    }
+  }
+  truth.regions.forEach((r, i) => {
+    const b = document.createElement('div');
+    b.className = 'box' + (i === sel ? ' sel' : '') + (r.ignore || r.kind === 'sfx' ? ' ignored' : '');
+    place(b, r);
+    const t = document.createElement('div'); t.className = 'tag'; t.textContent = `${i + 1} ${r.kind || 'bubble'}`;
+    const grip = document.createElement('div'); grip.className = 'grip';
+    b.append(t, grip);
+    b.onpointerdown = e => { e.stopPropagation(); select(i); drag(e, r, e.target === grip ? 'resize' : 'move'); };
+    wrap.append(b);
+  });
+  $('regions').replaceChildren(...truth.regions.map((r, i) => {
+    const li = document.createElement('li');
+    li.textContent = `${i + 1}. ${r.text || '(no text)'}`;
+    li.className = i === sel ? 'on' : '';
+    li.onclick = () => select(i);
+    return li;
+  }));
+  const r = truth.regions[sel];
+  $('editor').hidden = !r;
+  if (r) {
+    if (document.activeElement !== $('text')) $('text').value = r.text || '';
+    $('kind').value = r.kind || 'bubble';
+    $('ignore').checked = !!r.ignore;
+  }
+}
+
+function select(i) { sel = i; draw(); if (i >= 0) $('text').focus(); }
+const changed = () => { dirty = true; status('Unsaved changes'); };
+
+const point = e => { const b = wrap.getBoundingClientRect(); return { x: (e.clientX - b.left) / scale, y: (e.clientY - b.top) / scale }; };
+function drag(e, r, mode) {
+  const start = point(e), orig = { ...r };
+  const move = ev => {
+    const p = point(ev), dx = p.x - start.x, dy = p.y - start.y;
+    if (mode === 'move') { r.x = Math.round(orig.x + dx); r.y = Math.round(orig.y + dy); }
+    else { r.w = Math.max(6, Math.round(orig.w + dx)); r.h = Math.max(6, Math.round(orig.h + dy)); }
+    draw();
+  };
+  const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); if (r.x !== orig.x || r.y !== orig.y || r.w !== orig.w || r.h !== orig.h) changed(); };
+  addEventListener('pointermove', move); addEventListener('pointerup', up);
+}
+
+wrap.addEventListener('pointerdown', e => {
+  if (!page || e.button !== 0) return;
+  const s = point(e);
+  const r = { x: Math.round(s.x), y: Math.round(s.y), w: 0, h: 0, text: '', kind: 'bubble' };
+  let added = false;
+  const move = ev => {
+    const p = point(ev);
+    r.x = Math.round(Math.min(s.x, p.x)); r.y = Math.round(Math.min(s.y, p.y));
+    r.w = Math.round(Math.abs(p.x - s.x)); r.h = Math.round(Math.abs(p.y - s.y));
+    if (!added && r.w > 6 && r.h > 6) { truth.regions.push(r); added = true; sel = truth.regions.length - 1; }
+    if (added) draw();
+  };
+  const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); if (added) { changed(); select(sel); } else select(-1); };
+  addEventListener('pointermove', move); addEventListener('pointerup', up);
+});
+
+$('text').oninput = () => { truth.regions[sel].text = $('text').value; changed(); draw(); };
+$('kind').onchange = () => { truth.regions[sel].kind = $('kind').value; changed(); draw(); };
+$('ignore').onchange = () => { if ($('ignore').checked) truth.regions[sel].ignore = true; else delete truth.regions[sel].ignore; changed(); draw(); };
+$('delete').onclick = () => { truth.regions.splice(sel, 1); sel = -1; changed(); draw(); };
+$('verified').onchange = () => { truth.verified = $('verified').checked; changed(); };
+$('tags').oninput = () => { truth.tags = $('tags').value.split(',').map(s => s.trim()).filter(Boolean); changed(); };
+$('source').oninput = () => { truth.source = $('source').value; changed(); };
+$('licence').oninput = () => { truth.licence = $('licence').value; changed(); };
+$('zoom').onchange = layout;
+$('ghosts').onchange = draw;
+addEventListener('resize', layout);
+addEventListener('beforeunload', e => { if (dirty) e.preventDefault(); });
+
+addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save(); return; }
+  const typing = /^(TEXTAREA|INPUT|SELECT)$/.test(document.activeElement?.tagName);
+  if (!typing && (e.key === 'Delete' || e.key === 'Backspace') && sel >= 0) { $('delete').click(); e.preventDefault(); }
+  if (e.key === 'Escape') { document.activeElement?.blur(); select(-1); }
+});
+
+async function save() {
+  if (!page) return;
+  for (const r of truth.regions) { r.text = (r.text || '').trim(); if (!r.kind) r.kind = 'bubble'; }
+  const res = await fetch('/api/truth/' + encodeURIComponent(page.name), { method: 'POST', body: JSON.stringify(truth) });
+  if (!res.ok) { status('Save failed: ' + await res.text()); return; }
+  dirty = false;
+  status(`Saved ${truth.regions.length} regions${truth.verified === false ? ' (draft)' : ''}`);
+  page.truth = structuredClone(truth);
+  await loadPages(page.name);
+}
+$('save').onclick = save;
+
+$('draft').onclick = async () => {
+  if (!page) return;
+  status('Reading the page with the engine…');
+  const draft = await (await fetch('/api/draft/' + encodeURIComponent(page.name), { method: 'POST' })).json();
+  const overlaps = (a, b) => Math.min(a.x + a.w, b.x + b.w) > Math.max(a.x, b.x) && Math.min(a.y + a.h, b.y + b.h) > Math.max(a.y, b.y);
+  const added = draft.regions.filter(r => !truth.regions.some(t => overlaps(r, t)));
+  truth.regions.push(...added);
+  if (added.length) changed();
+  draw();
+  status(`Added ${added.length} engine reads; check each text against the page.`);
+};
+
+await loadPages();
+if (pages.length) open(pages[0].name);
+</script>
+</html>
