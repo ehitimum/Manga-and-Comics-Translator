@@ -12,9 +12,13 @@
     return best;
   }
 
-  // Fit an overlay's text to its box. Needs the element laid out (in the document).
+  // Fit an overlay's text to its box. Needs the element laid out (in the document). Lines wrap only between
+  // words, so a word too long for the box overflows and the font shrinks until it fits; only when even the
+  // smallest size overflows may words break (mtp-tight).
   function fitText(el, { min = 9, max = 28 } = {}) {
-    const limit = Math.max(min, Math.min(max, Math.floor(el.clientHeight * 0.6)));
+    const vertical = el.classList.contains?.('mtp-vertical');
+    const limit = Math.max(min, Math.min(max, Math.floor((vertical ? el.clientWidth : el.clientHeight) * 0.6)));
+    el.classList.remove?.('mtp-tight');
     const fits = size => {
       el.style.fontSize = size + 'px';
       return el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1;
@@ -34,9 +38,15 @@
     Object.assign(el.style, { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px', padding: `${py}px ${px}px` });
   }
 
+  // A box at least this many times taller than wide (a vertical side note) gets its English set top to
+  // bottom: horizontal English cannot fit a column a few characters wide at a readable size.
+  const VERTICAL_RATIO = 4;
+  const isVerticalBox = item => item.w > 0 && item.h >= item.w * VERTICAL_RATIO;
+
   function createOverlay(item, doc = document) {
     const el = doc.createElement('div');
-    el.className = 'mtp-o ' + (item.shape === 'ellipse' ? 'mtp-ellipse' : 'mtp-rect') + (item.dark ? ' mtp-dark' : '') + (item.automatic ? '' : ' mtp-provider');
+    el.className = 'mtp-o ' + (item.shape === 'ellipse' ? 'mtp-ellipse' : 'mtp-rect') + (item.dark ? ' mtp-dark' : '') +
+      (item.automatic ? '' : ' mtp-provider') + (isVerticalBox(item) ? ' mtp-vertical' : '');
     el.lang = 'en';
     el.textContent = item.text;
     el.title = item.source ? `${item.text}\n\n${item.source}` : item.text;
@@ -47,14 +57,15 @@
     .mtp-o { position:absolute; box-sizing:border-box; display:flex; align-items:center; justify-content:center;
       text-align:center; margin:0; overflow:hidden; pointer-events:none; background:#fff; color:#111;
       font:700 14px/1.12 "Comic Neue","Wild Words","Comic Sans MS","Segoe UI",system-ui,sans-serif;
-      text-wrap:balance; hyphens:auto; overflow-wrap:anywhere; writing-mode:horizontal-tb; letter-spacing:0;
-      text-transform:none; text-shadow:none; }
+      text-wrap:balance; hyphens:manual; overflow-wrap:normal; word-break:normal; writing-mode:horizontal-tb;
+      letter-spacing:0; text-transform:none; text-shadow:none; }
     .mtp-ellipse { border-radius:50%; }
     .mtp-rect { border-radius:3px; }
     .mtp-dark { background:#0b0b0b; color:#fff; }
     .mtp-provider { border:1.5px solid rgba(0,0,0,.55); }
-    .mtp-tight { overflow-wrap:anywhere; word-break:break-all; }
+    .mtp-vertical { writing-mode:vertical-rl; text-orientation:mixed; }
+    .mtp-tight { overflow-wrap:anywhere; }
   `;
 
-  globalThis.MTPRender = { CSS, fitFontSize, fitText, createOverlay, layout };
+  globalThis.MTPRender = { CSS, fitFontSize, fitText, createOverlay, layout, isVerticalBox };
 })();

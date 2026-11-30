@@ -5,7 +5,7 @@
 - The default path stays as it is: heuristic bubble detection plus Tesseract (about 0.2 s per screen, no download beyond 5.5 MB).
 - **Accurate mode** (opt-in, Settings → Behavior) downloads about 128 MB once, from pinned Hugging Face revisions with a SHA-256 check per file. Both models are Apache-2.0:
   - **Comic text & bubble detector**, small: `ogkalu/comic-text-and-bubble-detector`, `detector-v4-s_int8.onnx` (RT-DETR-v2, 11 MB). It finds bubbles, text inside bubbles, and text outside bubbles. Accurate mode adds the regions the heuristic missed: grey or textured bubbles, narration, and text drawn on the art.
-  - **manga-ocr**: `onnx-community/manga-ocr-base-ONNX`, uint8 encoder (87 MB) + int8 decoder (30 MB), vocabulary from `kha-white/manga-ocr-base`. It re-reads bubbles where Tesseract's confidence is below 60, and reads every region the detector adds.
+  - **manga-ocr**: `onnx-community/manga-ocr-base-ONNX`, uint8 encoder (87 MB) + int8 decoder (30 MB), vocabulary from `kha-white/manga-ocr-base`. It re-reads bubbles where Tesseract's confidence is below 60, and reads the regions the detector adds. It only reads where the detector found text: manga-ocr always answers with a fluent line, even for a face or a shirt, and a bubble-shaped area with no text in it (or a bubble the detector adds with no text box inside) is skipped. On the real-page benchmark this took false readings from 65 to 0 with no real text lost.
 - Hugging Face sends CORS headers, so no extra host permission is needed.
 - Extension pages are cross-origin isolated (COOP `same-origin`, COEP `credentialless`), so ONNX Runtime Web uses up to 4 threads.
 
