@@ -82,8 +82,12 @@ export async function serverReady(url) {
 export function serverTranslator(url, glossary = {}) {
   return {
     kind: 'server',
+    // Remembered translations belong to this server and name list: another model or a changed name must not reuse them.
+    cacheKey: `server|${url}|${JSON.stringify(glossary)}`,
     // Returns one translation per text, or null where the server rejected its own output.
     async translateBatch(texts) {
+      // Just failed (stopped or overloaded): don't queue more behind it; the quick translations stay.
+      if (serverHealth.url === url && !serverHealth.ok && Date.now() - serverHealth.at < 30000) return texts.map(() => null);
       try {
         const r = await fetch(`${url}/translate`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -114,12 +118,15 @@ export async function chromeIfReady() {
 
 // Which translators a page uses: `primary` for whole sentences, optional `fast` for an instant first pass.
 export async function chooseTranslators(settings = {}, status = () => {}) {
-  if (settings.debugEchoTranslator) return { primary: echo, fast: null };
   if (settings.translatorServer && settings.translatorServerUrl) {
     const url = settings.translatorServerUrl.replace(/\/$/, '');
-    if (await serverReady(url)) return { primary: serverTranslator(url, settings.glossary || {}), fast: await chromeIfReady() };
+    // Something quick always goes first, so a slow server never leaves bubbles empty: Chrome's translator,
+    // or the downloaded fallback model while Chrome's language pack isn't there (the echo stand-in in tests).
+    const quick = async () => settings.debugEchoTranslator ? echo : await chromeIfReady() || await getTranslator(status).catch(() => null);
+    if (await serverReady(url)) return { primary: serverTranslator(url, settings.glossary || {}), fast: await quick() };
     status('Translation server not reachable · using the built-in translator');
   }
+  if (settings.debugEchoTranslator) return { primary: echo, fast: null };
   return { primary: await getTranslator(status), fast: null };
 }
 

@@ -49,6 +49,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   switch (request.action) {
     case 'capture_and_translate': return reply(captureAndTranslate(sender, request));
     case 'translate_source_image': return reply(translateSourceImage(sender, request));
+    case 'translation_focus':
+      if (sender.tab?.id >= 0) sendToEngine({ action: 'engine_focus', tabId: sender.tab.id, pageId: request.pageId, keys: request.keys });
+      return;
     case 'page_translation_status':
     case 'page_translation_result':
       if (fromEngine && request.tabId >= 0) chrome.tabs.sendMessage(request.tabId, request, { frameId: 0 }).catch(() => {});
@@ -95,6 +98,10 @@ async function engineSettings() {
 }
 
 // A new offscreen document needs a moment before its module registers a listener: retry until it answers.
+// Only if the engine is already running: focus updates and tab closes don't need to start it.
+const sendToEngine = message => chrome.runtime.sendMessage(message).catch(() => {});
+chrome.tabs.onRemoved.addListener(tabId => sendToEngine({ action: 'engine_focus', tabId, pageId: 'closed', keys: [] }));
+
 async function forwardToEngine(message) {
   await ensureEngine();
   const full = { ...message, settings: await engineSettings() };
@@ -153,7 +160,7 @@ async function translateSourceImage(sender, request) {
   if (provider !== 'browser') return { error: 'unsupported' };
   const response = await forwardToEngine({
     action: 'translate_image', tabId: sender.tab.id, url: request.url, width: request.width,
-    height: request.height, imageKey: request.imageKey, priority: request.priority ?? 0,
+    height: request.height, imageKey: request.imageKey, priority: request.priority ?? 0, pageId: request.pageId,
   });
   return response || { error: 'No response from the engine.' };
 }
@@ -207,7 +214,10 @@ async function testTranslatorServer(settings) {
     return { ok: false, error: 'Translation server not running. Start it with server/translator/start.ps1 (Windows) or start.sh.' };
   }
   if (body?.name !== 'mtp-translator') return { ok: false, error: 'Something else is running at that address.' };
-  if (body.ready) return { ok: true, message: `${body.model} ready${body.backend ? ` (${body.backend})` : ''}` };
+  if (body.ready) {
+    const speed = body.speed ? ` · about ${body.speed.seconds_per_bubble} s per bubble${body.speed.device ? ` on the ${body.speed.device}` : ''}` : '';
+    return { ok: true, message: `${body.model} ready${body.backend ? ` (${body.backend})` : ''}${speed}` };
+  }
   // The server stays up when the model can't start, so it can say why here.
   return { ok: false, error: body.error ? `The translation server could not start the model: ${body.error}` : 'The server is still loading the model.' };
 }

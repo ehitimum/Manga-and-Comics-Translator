@@ -95,6 +95,8 @@ class BackendError(RuntimeError):
 
 
 MAX_ITEMS, MAX_CHARS = 64, 600
+N_CTX = 1024  # prompt (~90 tokens) + the longest allowed text + max_tokens_for() fit; a smaller cache is faster
+RETRY_ON = {"repetition", "not English"}  # the retry uses a stronger repeat penalty, which helps only these
 
 JAPANESE = re.compile(r"[぀-ヿ一-鿿]")
 # A reply about the task instead of a translation ("Translate the following Japanese text…", "I can't
@@ -187,7 +189,7 @@ class Translator:
         if source in self.cache:
             return {"text": self.cache[source], "ok": True, "cached": True}
         reason = "empty"
-        for penalty in self.penalties:  # the retry pushes harder against loops
+        for penalty in self.penalties:
             try:
                 with self.lock:
                     english = clean(self.generate(source, max_tokens_for(source), penalty))
@@ -198,6 +200,8 @@ class Translator:
             if reason is None:
                 self.cache[source] = english
                 return {"text": english, "ok": True}
+            if reason not in RETRY_ON:  # retrying costs a whole generation; only a penalty-fixable fault is worth it
+                break
         return {"text": "", "ok": False, "reason": reason}
 
 
@@ -243,7 +247,7 @@ def describe(error: BaseException) -> str:
 def load_model(path: Path, threads: int, model: dict):
     from llama_cpp import Llama  # imported here so the logic above can be tested without it
 
-    llm = Llama(model_path=str(path), n_ctx=2048, n_threads=threads, n_gpu_layers=-1, verbose=False)
+    llm = Llama(model_path=str(path), n_ctx=N_CTX, n_threads=threads, n_gpu_layers=-1, verbose=False)
 
     def generate(text: str, max_tokens: int, repeat_penalty: float) -> str:
         # Tokenized here so the prompt's control tokens count as such and BOS comes first.
@@ -252,6 +256,8 @@ def load_model(path: Path, threads: int, model: dict):
                                     stop=model["stop"])
         return out["choices"][0]["text"]
 
+    import llama_cpp
+    generate.device = lambda: "graphics card" if llama_cpp.llama_supports_gpu_offload() else "processor (CPU)"
     return generate
 
 
@@ -358,11 +364,21 @@ def ollama_backend(base: str, model: dict = MODELS[DEFAULT_MODEL], pull=True, la
     def generate(text: str, max_tokens: int, repeat_penalty: float) -> str:
         out = json.loads(call("/api/generate", {
             "model": name, "prompt": model["prompt"].format(text=text), "raw": True, "stream": False,
-            "keep_alive": "30m", "options": {"temperature": 0, "repeat_penalty": repeat_penalty,
+            "keep_alive": "60m", "options": {"temperature": 0, "repeat_penalty": repeat_penalty, "num_ctx": N_CTX,
                                              "num_predict": max_tokens, "stop": model["stop"]},
         }, timeout=120))
         return out.get("response", "")
 
+    def device():
+        """Where Ollama put the loaded model: all in graphics memory, split, or all on the processor."""
+        loaded = json.loads(call("/api/ps", timeout=5)).get("models", [])
+        info = next((m for m in loaded if name in (m.get("name"), m.get("model"))), None)
+        if not info:
+            return None
+        vram, size = info.get("size_vram", 0), info.get("size", 0) or 1
+        return "graphics card" if vram >= 0.9 * size else "processor and graphics card" if vram else "processor (CPU)"
+
+    generate.device = device
     return generate
 
 
@@ -425,8 +441,11 @@ def make_handler(state: dict):
 
         def _json(self, status: int, body: dict):
             data = json.dumps(body, ensure_ascii=False).encode()
-            self._headers(status, len(data))
-            self.wfile.write(data)
+            try:
+                self._headers(status, len(data))
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass  # the extension stopped waiting (it moved on to another page); nothing to report
 
         def do_OPTIONS(self):
             self._headers(204)
@@ -434,8 +453,8 @@ def make_handler(state: dict):
         def do_GET(self):
             if self.path.rstrip("/") in ("", "/health"):
                 self._json(200, {"ok": True, "name": NAME, "api": API_VERSION, "model": state["model"]["name"],
-                                 "ready": state.get("translator") is not None,
-                                 "backend": state.get("backend"), "error": state.get("error")})
+                                 "ready": state.get("translator") is not None, "backend": state.get("backend"),
+                                 "speed": state.get("speed"), "error": state.get("error")})
             else:
                 self._json(404, {"error": "not found"})
 
@@ -467,6 +486,47 @@ def make_handler(state: dict):
     return Handler
 
 
+def keep_console_responsive():
+    """Windows: clicking into a console window starts a text selection ("QuickEdit") that pauses any program
+    printing to it, which looks like the server hanging. Turn that off for this window."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle, mode = kernel32.GetStdHandle(-10), ctypes.c_uint32()  # STD_INPUT_HANDLE
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, (mode.value & ~0x0040) | 0x0080)  # QuickEdit off, extended flags on
+    except Exception:
+        pass
+
+
+def speed_check(translator: Translator, generate) -> dict:
+    """Translate two short lines: the first loads the model, the second shows the speed a reader will see."""
+    translator.translate_one("こんにちは", {})
+    started = time.time()
+    translator.translate_one("今日はいい天気だね、散歩に行こうか", {})
+    seconds = time.time() - started
+    try:
+        device = generate.device() if hasattr(generate, "device") else None
+    except Exception:
+        device = None
+    return {"seconds_per_bubble": round(seconds, 1), "device": device}
+
+
+def speed_advice(speed: dict, model_key: str) -> str:
+    seconds, device = speed["seconds_per_bubble"], speed.get("device") or "this PC"
+    line = f"Speed check: {seconds:.1f} s for a short speech bubble, on the {device}."
+    if seconds <= 2.5:
+        return line
+    tips = ["Chrome's quick translation shows at once; this model's replaces it bubble by bubble."]
+    if model_key != "cat":
+        tips.append("For about 5x the speed with weaker translations, start with --model cat.")
+    if device and "graphics" not in device:
+        tips.append("A graphics card (NVIDIA with 4 GB or more) makes it about 10x faster.")
+    return line + " That is slow.\n  " + "\n  ".join(tips)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Local translation server for Manga Translator Pro")
     parser.add_argument("--port", type=int, default=int(os.environ.get("MTP_TRANSLATOR_PORT", 8687)))
@@ -482,8 +542,9 @@ def main(argv=None):
     if args.probe is not None:
         return probe(args.probe, args.threads, MODELS[args.model])
 
+    keep_console_responsive()
     model = MODELS[args.model]
-    state = {"translator": None, "backend": None, "error": None, "model": model, "verbose": args.verbose}
+    state = {"translator": None, "backend": None, "speed": None, "error": None, "model": model, "verbose": args.verbose}
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))  # localhost only
     except OSError:
@@ -499,7 +560,13 @@ def main(argv=None):
             print(f"\nThe translation model could not start. {state['error']}\n"
                   "The extension shows this message too. Press Ctrl+C to stop.", flush=True)
             return
-        state.update(translator=Translator(generate, model["penalties"]), backend=backend)
+        translator = Translator(generate, model["penalties"])
+        try:
+            state["speed"] = speed_check(translator, generate)
+            print(speed_advice(state["speed"], args.model), flush=True)
+        except Exception as error:  # the check is only advice
+            print(f"Speed check skipped: {describe(error)}", flush=True)
+        state.update(translator=translator, backend=backend)
         print(f"Ready ({backend}). Leave this window open while you read; press Ctrl+C to stop.", flush=True)
 
     threading.Thread(target=load, daemon=True).start()

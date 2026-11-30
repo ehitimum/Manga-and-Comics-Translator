@@ -27,6 +27,8 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
       })());
     case 'engine_stats': respond({ ...stats, cachedCrops: crops.size, isolated: globalThis.crossOriginIsolated, poolSize: pool.size }); return;
     case 'engine_cancel': latest.set(request.tabId, -1); respond({ ok: true }); return;
+    // Which images of a tab are on screen now (nearest first): the translation server works on those first.
+    case 'engine_focus': focus.set(request.tabId, { pageId: request.pageId, keys: request.keys || [] }); pumpRefine(); respond({ ok: true }); return;
     case 'accurate_install': return reply(accurate.install(m => send({ action: 'page_translation_status', tabId: request.tabId, message: m })).then(() => ({ ok: true })));
     case 'accurate_remove': return reply(accurate.remove().then(() => ({ ok: true })));
     case 'translate_captured_page': {
@@ -42,8 +44,9 @@ async function translateCapture(req) {
   try {
     const alive = () => latest.get(req.tabId) === req.requestId;
     // A capture may cut bubbles at the screen edge; keep them (flagged partial) rather than miss them.
+    // It shows what is on screen, so its server work goes before everything else.
     return await runPipeline(source, req, alive, result =>
-      send({ action: 'page_translation_result', tabId: req.tabId, requestId: req.requestId, result }), { allowEdges: true });
+      send({ action: 'page_translation_result', tabId: req.tabId, requestId: req.requestId, result }), { allowEdges: true, rank: () => -1 });
   } finally { source.close(); }
 }
 
@@ -85,15 +88,23 @@ async function translateImage(req) {
   try {
     if (req.width && Math.abs(source.width - req.width) > 2) throw Error('Fetched image differs from the page image');
     stats.images++;
-    const results = await runPipeline(source, req, () => true, result =>
-      send({ action: 'page_translation_result', tabId: req.tabId, imageKey: req.imageKey, result }));
-    await idb('put', cacheKey, results).catch(() => {});
+    // The page's own reading order decides which image the translation server takes next; pages of an
+    // older document in this tab are dropped.
+    const alive = () => (focus.get(req.tabId)?.pageId ?? req.pageId) === req.pageId;
+    const rank = () => {
+      const at = focus.get(req.tabId)?.keys.indexOf(req.imageKey) ?? -1;
+      return at >= 0 ? at : 1000 + (req.priority ?? 0) / 1e5;
+    };
+    // Cached once the server's translations are in too, so a revisit shows the final text.
+    const results = await runPipeline(source, req, alive, result =>
+      send({ action: 'page_translation_result', tabId: req.tabId, imageKey: req.imageKey, result }),
+    { rank, onComplete: final => { if (alive()) idb('put', cacheKey, final).catch(() => {}); } });
     return { results, width: source.width, height: source.height };
   } finally { source.close(); }
 }
 
 // ---- the pipeline: detect → masked crops → OCR (pool, cached) → streamed batched translation
-async function runPipeline(source, req, alive, emit, { allowEdges = false } = {}) {
+async function runPipeline(source, req, alive, emit, { allowEdges = false, rank = () => 0, onComplete = () => {} } = {}) {
   const settings = req.settings || {};
   const status = message => send({ action: 'page_translation_status', tabId: req.tabId, message });
   status('Finding speech bubbles…');
@@ -164,11 +175,13 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false } = {}
   // with a line per bubble, so the model sees the whole sentence and each line comes back to its own bubble.
   const groups = [...(primary.kind === 'server' ? groupSentences(entries) : entries.map(e => [e])), ...extras.map(e => [e])];
   const joined = g => g.map(e => e.read.text).join('\n');
-  const cached = text => translations.get(primary.kind + ':' + text);
+  const memo = (primary.cacheKey || primary.kind) + ':';
+  const cached = text => translations.get(memo + text);
+  let quickDone = Promise.resolve();
   if (fast) { // instant per-bubble pass while the local server works on whole sentences
     const quick = translationQueue(fast, (item, en) => { if (!results.has(item.entry.id)) publish(item.entry, en, false); });
     for (const g of groups) if (!cached(joined(g))) for (const e of g) quick.push({ text: e.read.text, entry: e });
-    quick.drain().catch(() => {});
+    quickDone = quick.drain().catch(() => {});
   }
   const failed = [];
   const place = (group, english) => {
@@ -177,27 +190,72 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false } = {}
     group.forEach((e, k) => lines[k] ? publish(e, lines[k], !!fast) : failed.push(e));
     return true;
   };
-  const main = translationQueue(primary, (item, english) => {
-    if (!english) { failed.push(...item.group); return; }
-    if (place(item.group, english)) translations.set(primary.kind + ':' + item.text, english);
-    else for (const e of item.group) main.push({ text: e.read.text, group: [e] }); // lines merged: one by one
-  }, { batch: primary.kind === 'server' ? 1 : 4 }); // the server's answers replace the quick ones as each arrives
+  // Where a translation failed, use the built-in translator bubble by bubble.
+  const backfill = async () => {
+    const missing = failed.filter(e => !results.has(e.id));
+    if (!missing.length || !alive()) return;
+    const backup = fast || (primary.kind === 'server' ? await getTranslator(status).catch(() => null) : null);
+    if (!backup) return;
+    const q = translationQueue(backup, (item, en) => publish(item.entry, en, false));
+    for (const e of missing) q.push({ text: e.read.text, entry: e });
+    await q.drain().catch(() => {});
+  };
+  const todo = [];
   for (const g of groups) {
     const text = joined(g), known = cached(text);
-    if (!(known && place(g, known))) main.push({ text, group: g });
+    if (!(known && place(g, known))) todo.push({ text, group: g });
   }
+
+  if (primary.kind === 'server') {
+    // The local model can be slow on a CPU. The page doesn't wait for it: Chrome's quick translations are
+    // the answer now, and the server's replace them one sentence at a time from the shared queue below.
+    await quickDone;
+    const finished = refine({ rank, alive, pending: todo, run: async item => {
+      const [english] = await primary.translateBatch([item.text]);
+      if (!english) { failed.push(...item.group); return; }
+      if (place(item.group, english)) translations.set(memo + item.text, english);
+      else return item.group.map(e => ({ text: e.read.text, group: [e] })); // lines merged: one by one, next
+    } });
+    finished.then(backfill).then(() => onComplete([...results.values()])).catch(() => {});
+    return [...results.values()];
+  }
+  const main = translationQueue(primary, (item, english) => {
+    if (!english) { failed.push(...item.group); return; }
+    if (place(item.group, english)) translations.set(memo + item.text, english);
+    else for (const e of item.group) main.push({ text: e.read.text, group: [e] });
+  }, { batch: 4 });
+  for (const item of todo) main.push(item);
   await main.drain();
-  // Where the server rejected its own output, fall back to the built-in translator bubble by bubble.
-  const missing = failed.filter(e => !results.has(e.id));
-  if (missing.length && alive()) {
-    const backup = fast || (primary.kind === 'server' ? await getTranslator(status).catch(() => null) : null);
-    if (backup) {
-      const q = translationQueue(backup, (item, en) => publish(item.entry, en, false));
-      for (const e of missing) q.push({ text: e.read.text, entry: e });
-      await q.drain().catch(() => {});
+  await backfill();
+  const final = [...results.values()];
+  onComplete(final);
+  return final;
+}
+
+// ---- the translation server's queue, shared by every page and tab. One sentence at a time, always from
+// the batch that is nearest the reader's screen (lowest rank); batches no one can see any more are dropped.
+const focus = new Map();    // tabId -> { pageId, keys: image keys on screen, nearest first }
+const refineQueue = [];     // { rank(), alive(), pending: [{ text, group }], run(item) -> follow-up items, resolve }
+let refining = false;
+function refine(batch) {
+  return new Promise(resolve => { refineQueue.push({ ...batch, resolve }); pumpRefine(); });
+}
+async function pumpRefine() {
+  if (refining) return;
+  refining = true;
+  try {
+    for (;;) {
+      for (let i = refineQueue.length - 1; i >= 0; i--) {
+        const b = refineQueue[i];
+        if (!b.pending.length || !b.alive()) { refineQueue.splice(i, 1); b.resolve(); }
+      }
+      if (!refineQueue.length) break;
+      const batch = refineQueue.reduce((a, b) => (b.rank() < a.rank() ? b : a));
+      const item = batch.pending.shift();
+      const more = await batch.run(item).catch(() => null);
+      if (more?.length) batch.pending.unshift(...more);
     }
-  }
-  return [...results.values()];
+  } finally { refining = false; }
 }
 
 // Average brightness of a region decides white-on-black overlays.

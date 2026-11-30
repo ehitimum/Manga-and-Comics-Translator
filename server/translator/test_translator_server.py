@@ -80,6 +80,24 @@ class Logic(unittest.TestCase):
         self.assertTrue(r["cached"]); self.assertEqual(len(n), 1)
 
 
+    def test_no_retry_where_a_penalty_cannot_help(self):
+        calls = []
+        t = ts.Translator(lambda text, n, penalty: calls.append(penalty) or "Translate the following Japanese text into English.")
+        self.assertEqual(t.translate("ッ", {})["reason"], "not a translation")
+        self.assertEqual(calls, [1.15])  # one generation, not two: slow PCs can't afford a pointless retry
+
+    def test_speed_check_and_advice(self):
+        def generate(text, *_):
+            return "Hello."
+        generate.device = lambda: "processor (CPU)"
+        speed = ts.speed_check(ts.Translator(generate), generate)
+        self.assertEqual(speed["device"], "processor (CPU)")
+        self.assertLess(speed["seconds_per_bubble"], 1)
+        self.assertTrue(ts.speed_advice(speed, "translategemma").startswith("Speed check: 0.0 s for a short speech bubble, on the processor (CPU)."))
+        slow = ts.speed_advice({"seconds_per_bubble": 6.0, "device": "processor (CPU)"}, "translategemma")
+        self.assertIn("--model cat", slow); self.assertIn("graphics card", slow)
+        self.assertNotIn("--model cat", ts.speed_advice({"seconds_per_bubble": 6.0, "device": "graphics card"}, "cat"))
+
     def test_model_error_fails_only_that_text(self):
         def generate(*a):
             raise ConnectionRefusedError("Ollama stopped")
@@ -108,6 +126,7 @@ class Http(unittest.TestCase):
         with urllib.request.urlopen(self.url + "/health") as r:
             body = json.load(r)
         self.assertTrue(body["ok"]); self.assertEqual(body["name"], "mtp-translator"); self.assertTrue(body["ready"])
+        self.assertIn("speed", body)
 
     def test_translate_with_glossary_and_cors(self):
         body, headers = self.post({"items": [{"id": "a", "text": "タケル君"}, {"id": "b", "text": " "}], "glossary": {"タケル": "Takeru"}})
@@ -237,6 +256,8 @@ class FakeOllama(unittest.TestCase):
                 data = json.dumps(body).encode()
                 self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
             def do_GET(self):
+                if self.path == "/api/ps":
+                    return self._send({"models": [{"name": "hf.co/bullerwins/translategemma-4b-it-GGUF:Q4_K_M", "size": 3000, "size_vram": 0}]})
                 self._send({"models": [{"name": "other:latest"}]})
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -249,7 +270,9 @@ class FakeOllama(unittest.TestCase):
         try:
             gen = ts.ollama_backend(url, ts.MODELS["cat"])
             self.assertEqual(gen("こんにちは", 40, 1.15), " Hello. ")
-            ts.ollama_backend(url)("こんにちは", 40, 1.0)  # default: TranslateGemma
+            gemma_generate = ts.ollama_backend(url)  # default: TranslateGemma
+            gemma_generate("こんにちは", 40, 1.0)
+            self.assertEqual(gemma_generate.device(), "processor (CPU)")
         finally:
             srv.shutdown()
         self.assertEqual(seen[0], ("/api/pull", {"model": "hf.co/mmnga-o/CAT-Translate-0.8b-gguf:Q4_K_M", "stream": False}))
@@ -265,6 +288,7 @@ class FakeOllama(unittest.TestCase):
         self.assertTrue(gemma["prompt"].startswith("<start_of_turn>user\nYou are a professional Japanese (ja) to English (en) translator."))
         self.assertTrue(gemma["prompt"].endswith("into English:\n\n\nこんにちは<end_of_turn>\n<start_of_turn>model\n"))
         self.assertEqual(gemma["options"]["stop"], ["<end_of_turn>"])
+        self.assertEqual(gemma["options"]["num_ctx"], ts.N_CTX)  # always the same, so Ollama never reloads the model
 
 
 if __name__ == "__main__":

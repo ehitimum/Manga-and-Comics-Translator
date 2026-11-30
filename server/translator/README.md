@@ -40,6 +40,27 @@ The server then uses **Ollama** instead:
 
 If neither llama.cpp nor Ollama can start, the window says why. **Test connection** in the extension shows the same message.
 
+## Is my PC fast enough?
+
+When it starts, the server translates a test sentence and prints the speed, for example:
+
+```
+Speed check: 1.6 s for a short speech bubble, on the processor (CPU).
+```
+
+**Test connection** in the extension shows the same number. As a guide:
+
+| Seconds per bubble | What reading feels like | What helps |
+| --- | --- | --- |
+| under 1.5 | better translations follow almost at once | nothing needed |
+| 1.5 to 4 | quick translations first; the better ones fill in within a page or two | nothing needed, or `--model cat` |
+| over 4 | the better translations lag well behind | `--model cat` (about 5x faster), or a graphics card |
+
+- **Graphics card:** Ollama uses an NVIDIA card with 4 GB or more of memory by itself (some recent AMD cards too). That brings TranslateGemma down to a fraction of a second per bubble. Graphics built into the processor (Intel/AMD integrated) don't help; the model then runs on the processor.
+- **Memory:** TranslateGemma needs about 3.5 GB of free RAM: 8 GB in the PC is the minimum, 16 GB is comfortable. With less, use `--model cat`.
+
+However slow the server is, it never holds the page up. Pages are read and shown with Chrome's quick translation at once. The server works through what is on screen first, and drops work for pages you've left.
+
 ## Turn it on in the extension
 
 1. In **Settings**, choose **Chrome Translator** as the provider. Not *Local Server*: that is a different server that reads the pages itself.

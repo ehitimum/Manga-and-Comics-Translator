@@ -13,6 +13,8 @@
   const sampleMode = location.href === chrome.runtime.getURL('sample.html');
   let autoMode = false, siteAuto = false, showOriginal = false, busy = false, pendingAuto = false, pendingManual = false;
   let requestSeq = 0, current = null, imageSeq = 0, lastRun = null;
+  // This document's id: the engine drops translation work for a page that is no longer open in the tab.
+  const pageId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const items = [];
 
   // ------------------------------------------------------------ host
@@ -264,7 +266,7 @@
     img.dataset.mtpKey = key;
     imageByKey.set(key, img);
     const url = img.currentSrc || img.src, host = imageHost(img);
-    const promise = chrome.runtime.sendMessage({ action: 'translate_source_image', url, width: img.naturalWidth, height: img.naturalHeight, imageKey: key, priority })
+    const promise = chrome.runtime.sendMessage({ action: 'translate_source_image', url, width: img.naturalWidth, height: img.naturalHeight, imageKey: key, priority, pageId })
       .then(res => {
         if (!res || res.error) {
           lastSourceError = res?.error || 'no response';
@@ -296,11 +298,15 @@
   }
   function prefetch() {
     if (!active || sourceUnsupported || !isTop) return;
-    for (const { img, r } of chapterWindow()) {
+    const near = chapterWindow();
+    for (const { img, r } of near) {
       if (img.complete && img.naturalWidth) { if (isMangaImage(img)) translateImage(img, Math.max(0, r.top)); }
       // Lazy-loaded images are often still empty when they come near the screen.
       else if (!watchedLoads.has(img)) { watchedLoads.add(img); img.addEventListener('load', () => prefetch(), { once: true }); }
     }
+    // The translation server is slow on many PCs: tell it which pages are on screen now, nearest first.
+    const keys = near.map(x => x.img.dataset.mtpKey).filter(Boolean);
+    chrome.runtime.sendMessage({ action: 'translation_focus', pageId, keys }).catch(() => {});
   }
   let prefetchTimer;
   const schedulePrefetch = (delay = 250) => { clearTimeout(prefetchTimer); prefetchTimer = setTimeout(prefetch, delay); };

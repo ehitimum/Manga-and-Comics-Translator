@@ -393,7 +393,45 @@ async function pipelineSuite(x, port) {
   await helper2.close();
 }
 
-// Local translation server (server/translator) with CAT-Translate-0.8B: needs the server running on :8687.
+// A slow translation server (as on a PC without a graphics card) must never hold the page up: the page
+// finishes with the quick translations, and the server's replace them as they arrive. No model needed.
+async function slowServerSuite(x, port) {
+  const seen = [];
+  const json = (res, body) => res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(body));
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/health') return json(res, { ok: true, name: 'mtp-translator', ready: true, model: 'slow test server' });
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      const { items } = JSON.parse(body);
+      seen.push(...items.map(i => i.text));
+      setTimeout(() => json(res, { results: items.map(i => ({ id: i.id, ok: true, text: i.text.split('\n').map(l => `SLOW ${l}`).join('\n') })) }), 2000);
+    });
+  });
+  await new Promise(r => srv.listen(8775, '127.0.0.1', r));
+  try {
+    await x.set({ provider: 'browser', debugEchoTranslator: true, translatorServer: true, translatorServerUrl: 'http://127.0.0.1:8775', glossary: '' });
+    await x.page.bringToFront();
+    await x.page.goto(`http://127.0.0.1:${port}/fixtures/split-page.html`);
+    await x.inject();
+    const started = Date.now();
+    await x.message({ action: 'trigger_from_popup' });
+    let state;
+    for (let i = 0; i < 120; i++) { await sleep(100); state = await x.message({ action: 'overlay_state', debug: true }); if (state.items >= 4 && !state.busy) break; }
+    const quickMs = Date.now() - started;
+    check('a slow translation server does not hold the page up', state.items >= 4 && !state.busy && state.debug.every(d => d.text.startsWith('[EN]')),
+      `${state.items} quick overlays after ${quickMs} ms: ${JSON.stringify(state.debug.map(d => d.text))}`);
+    for (let i = 0; i < 100; i++) { await sleep(200); state = await x.message({ action: 'overlay_state', debug: true }); if (state.debug.every(d => d.text.startsWith('SLOW'))) break; }
+    check("the server's translations replace the quick ones as they arrive", state.items === 4 && state.debug.every(d => d.text.startsWith('SLOW')),
+      JSON.stringify(state.debug.map(d => d.text)));
+    check('a sentence over three bubbles reaches the server as three lines', seen.some(t => t.split('\n').length === 3), JSON.stringify(seen));
+  } finally {
+    srv.close();
+    await x.set({ translatorServer: false, translatorServerUrl: 'http://127.0.0.1:8687' });
+  }
+}
+
+// Local translation server (server/translator): needs the real server running on :8687.
 async function translatorSuite(x, port) {
   const up = await fetch('http://127.0.0.1:8687/health').then(r => r.json()).catch(() => null);
   if (!up?.ready) { console.log('  (translation server not running on :8687 — skipped)'); return; }
@@ -402,8 +440,12 @@ async function translatorSuite(x, port) {
   await x.page.goto(`http://127.0.0.1:${port}/fixtures/split-page.html`);
   await x.inject();
   await x.message({ action: 'trigger_from_popup' });
+  // The page shows quick translations first; wait until the server's have replaced them.
   let state;
-  for (let i = 0; i < 120; i++) { await sleep(250); state = await x.message({ action: 'overlay_state', debug: true }); if (state.items >= 4 && !state.busy) break; }
+  for (let i = 0; i < 360; i++) {
+    await sleep(250); state = await x.message({ action: 'overlay_state', debug: true });
+    if (state.items >= 4 && !state.busy && state.debug.some(d => /Takeru/.test(d.text)) && state.debug.some(d => /brother/i.test(d.text))) break;
+  }
   const texts = state.debug.map(d => d.text);
   if (process.env.MTP_DEBUG) console.log('  last run:', JSON.stringify(state.lastRun));
   console.log('  server translations:', JSON.stringify(state.debug.map(d => d.text)));
@@ -492,6 +534,7 @@ try {
       await hostileSuite(x);
       await pipelineSuite(x, 8770);
       if (args.has('--accurate')) await accurateSuite(x, 8770);
+      await slowServerSuite(x, 8770);
       await translatorSuite(x, 8770);
     } finally { await x.ctx.close(); fs.rmSync(x.ext, { recursive: true, force: true }); }
     await accessSuite(8770);
