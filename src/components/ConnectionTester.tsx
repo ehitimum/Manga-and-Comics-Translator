@@ -3,7 +3,11 @@ import { testConnection } from '../lib/storage';
 import type { ConnectionTestResult, ProviderId } from '../lib/types';
 import { Button, StatusBadge } from './ui';
 
-export function ConnectionTester({ provider }: { provider: ProviderId | 'translator' }) {
+export function ConnectionTester({ provider, onTranslatorServer }: {
+  provider: ProviderId | 'translator';
+  /** Offered when the address turns out to be the CAT-Translate server: switch the settings over to it. */
+  onTranslatorServer?: () => void;
+}) {
   const [state, setState] = useState<'idle' | 'loading' | 'ok' | 'warn' | 'err'>('idle');
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
 
@@ -37,6 +41,11 @@ export function ConnectionTester({ provider }: { provider: ProviderId | 'transla
           <p className="mt-2 text-xs text-[var(--color-muted)]">
             {result.message || result.error}
           </p>
+        )}
+        {result?.translatorServer && onTranslatorServer && (
+          <div className="mt-2">
+            <Button variant="primary" onClick={onTranslatorServer}>Use it as the translation server</Button>
+          </div>
         )}
         {result?.availableModels && result.availableModels.length > 0 && (
           <details className="mt-2 text-xs text-[var(--color-muted)]">

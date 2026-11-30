@@ -186,7 +186,15 @@ pip install -r requirements.txt
 uvicorn app:app --port 8001`}
                     </pre>
                   </div>
-                  <ConnectionTester provider="local" />
+                  <ConnectionTester
+                    provider="local"
+                    onTranslatorServer={() => update({
+                      provider: 'browser',
+                      translatorServer: true,
+                      translatorServerUrl: settings.localServerUrl,
+                      localServerUrl: 'http://localhost:8001',
+                    })}
+                  />
                 </div>
               </Card>
             </motion.section>

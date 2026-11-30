@@ -27,16 +27,25 @@ export async function translateWithLocalServer(base64Image, settings) {
 
 export async function testLocalServer(settings) {
   const url = (settings.localServerUrl || 'http://localhost:8001').replace(/\/$/, '');
+  let data;
   try {
     const res = await fetch(`${url}/health`);
     if (!res.ok) throw new Error(`Server returned ${res.status}`);
-    const data = await res.json();
-    return {
-      ok: true, serverReachable: true,
-      message: `Local server OK. ${data.detector || ''} ${data.ocr || ''} ${data.translator || ''}`.trim(),
-      details: data,
-    };
+    data = await res.json();
   } catch (e) {
     throw new Error(`Cannot reach local server at ${url}. Start it with: cd server && uvicorn app:app --port 8001`);
   }
+  // The CAT-Translate server (server/translator) only translates text; it is not an OCR backend.
+  if (data?.name === 'mtp-translator') {
+    return {
+      ok: false, serverReachable: true, translatorServer: true,
+      error: 'This is the CAT-Translate translation server, not the manga-ocr server, so it cannot read pages. ' +
+        'Use it as the translation server instead: pick Chrome Translator above, then turn on Behavior → Use the local translation server.',
+    };
+  }
+  return {
+    ok: true, serverReachable: true,
+    message: `Local server OK. ${data.detector || ''} ${data.ocr || ''} ${data.translator || ''}`.trim(),
+    details: data,
+  };
 }

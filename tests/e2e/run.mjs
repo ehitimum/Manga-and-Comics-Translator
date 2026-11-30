@@ -410,7 +410,16 @@ async function translatorSuite(x, port) {
   const full = await x.message({ action: 'overlay_state', debug: true });
   check('local server translates every bubble into English', full.items >= 4 && full.debug.every(d => d.text && !/[\u3040-\u30ff\u4e00-\u9fff]/.test(d.text)), `${full.items} overlays`);
   check('names from the glossary are used', texts.some(t => /Takeru/.test(t)) && texts.some(t => /Yui/.test(t)), JSON.stringify(texts));
-  await x.set({ translatorServer: false, debugEchoTranslator: true, glossary: '' });
+  // Its address typed into the manga-ocr "Local Server" provider must not pass as that server.
+  const helper = await x.ctx.newPage();
+  await helper.goto(x.sw.url().replace('background.js', 'sample.html'));
+  await x.set({ localServerUrl: 'http://127.0.0.1:8687' });
+  const wrong = await helper.evaluate(() => chrome.runtime.sendMessage({ action: 'test_connection', provider: 'local' }));
+  check('translation server is not mistaken for the manga-ocr server', !wrong.ok && wrong.translatorServer === true, wrong.error || wrong.message);
+  const right = await helper.evaluate(() => chrome.runtime.sendMessage({ action: 'test_connection', provider: 'translator' }));
+  check('translation server connection test names the backend', right.ok && /ready/.test(right.message), right.message || right.error);
+  await helper.close();
+  await x.set({ translatorServer: false, debugEchoTranslator: true, glossary: '', localServerUrl: 'http://localhost:8001' });
 }
 
 // Images on a host the extension may not read: step 1 must report it instead of failing silently.

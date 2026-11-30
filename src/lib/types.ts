@@ -25,6 +25,8 @@ export interface ConnectionTestResult {
   modelInstalled?: boolean;
   availableModels?: string[];
   details?: Record<string, unknown>;
+  /** The address answered as the CAT-Translate server (server/translator), not the one being tested. */
+  translatorServer?: boolean;
 }
 
 // Default model: gemini-2.5-flash gives good accuracy with paid free-tier quota.
