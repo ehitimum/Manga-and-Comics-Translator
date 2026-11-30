@@ -397,7 +397,7 @@ async function pipelineSuite(x, port) {
 // A slow translation server (as on a PC without a graphics card) must never hold the page up: the page
 // finishes with the quick translations, and the server's replace them as they arrive. No model needed.
 async function slowServerSuite(x, port) {
-  const seen = [];
+  const seen = [], contexts = [];
   const json = (res, body) => res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(body));
   const srv = http.createServer((req, res) => {
     if (req.url === '/health') return json(res, { ok: true, name: 'mtp-translator', ready: true, model: 'slow test server' });
@@ -406,6 +406,7 @@ async function slowServerSuite(x, port) {
     req.on('end', () => {
       const { items } = JSON.parse(body);
       seen.push(...items.map(i => i.text));
+      contexts.push(...items.map(i => ({ text: i.text, context: i.context || null })));
       setTimeout(() => json(res, { results: items.map(i => ({ id: i.id, ok: true, text: i.text.split('\n').map(l => `SLOW ${l}`).join('\n') })) }), 2000);
     });
   });
@@ -426,6 +427,11 @@ async function slowServerSuite(x, port) {
     check("the server's translations replace the quick ones as they arrive", state.items === 4 && state.debug.every(d => d.text.startsWith('SLOW')),
       JSON.stringify(state.debug.map(d => d.text)));
     check('a sentence over three bubbles reaches the server as three lines', seen.some(t => t.split('\n').length === 3), JSON.stringify(seen));
+    // The page's other bubble goes with the three-line sentence before it as context, and the other way round.
+    const after = contexts.find(c => c.text.startsWith('タケル')), first = contexts.find(c => c.text.split('\n').length === 3);
+    check('each sentence reaches the server with the bubbles around it as context',
+      after?.context?.before?.length === 3 && after.context.before[0].startsWith('お兄ちゃん') && first?.context?.after?.[0]?.startsWith('タケル'),
+      JSON.stringify(contexts));
   } finally {
     srv.close();
     await x.set({ translatorServer: false, translatorServerUrl: 'http://127.0.0.1:8687' });

@@ -69,7 +69,16 @@ test('overlapping regions keep the most confident', () => {
   assert.deepEqual(kept.map(k => k.confidence), [90]);
 });
 
-import { continues, groupSentences, splitLines, parseGlossary } from '../extension/engine/regions.js';
+import { continues, groupSentences, splitLines, parseGlossary, contextAround } from '../extension/engine/regions.js';
+
+test('context is the lines before and after a sentence, up to three each', () => {
+  const page = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  assert.deepEqual(contextAround(page, 4), { before: ['b', 'c', 'd'], after: ['f', 'g', 'h'] });
+  assert.deepEqual(contextAround(page, 3, 4), { before: ['a', 'b', 'c'], after: ['f', 'g', 'h'] }); // a two-bubble sentence
+  assert.deepEqual(contextAround(page, 0), { before: [], after: ['b', 'c', 'd'] });
+  assert.deepEqual(contextAround(page, 7, 7, 2), { before: ['f', 'g'], after: [] });
+  assert.equal(contextAround(['only'], 0), null);
+});
 
 test('sentence continuation across bubbles', () => {
   assert.equal(continues('お兄ちゃんのせいで'), true);

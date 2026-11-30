@@ -84,14 +84,17 @@ export function serverTranslator(url, glossary = {}) {
     kind: 'server',
     // Remembered translations belong to this server and name list: another model or a changed name must not reuse them.
     cacheKey: `server|${url}|${JSON.stringify(glossary)}`,
-    // Returns one translation per text, or null where the server rejected its own output.
-    async translateBatch(texts) {
+    // Returns one translation per text, or null where the server rejected its own output. contexts[i], if
+    // given, is { before: [...], after: [...] }: the bubbles around text i, sent as hints (servers before API 3
+    // ignore them).
+    async translateBatch(texts, contexts = []) {
       // Just failed (stopped or overloaded): don't queue more behind it; the quick translations stay.
       if (serverHealth.url === url && !serverHealth.ok && Date.now() - serverHealth.at < 30000) return texts.map(() => null);
       try {
+        const items = texts.map((text, i) => ({ id: String(i), text, ...(contexts[i] ? { context: contexts[i] } : {}) }));
         const r = await fetch(`${url}/translate`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: texts.map((text, i) => ({ id: String(i), text })), glossary }),
+          body: JSON.stringify({ items, glossary }),
           signal: AbortSignal.timeout(120000),
         });
         if (!r.ok) throw Error(`Translation server returned ${r.status}`);

@@ -1,7 +1,7 @@
 import { OcrPool } from './ocr.js';
 import { readPage } from './read.js';
-import { groupSentences, splitLines } from './regions.js';
-import { LRU } from './geometry.js';
+import { contextAround, groupSentences, splitLines } from './regions.js';
+import { LRU, readingOrder } from './geometry.js';
 import { chooseTranslators, getTranslator, translationQueue } from '../providers/pageTranslation.js';
 import * as accurate from './accurate.js';
 
@@ -127,6 +127,15 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
   // with a line per bubble, so the model sees the whole sentence and each line comes back to its own bubble.
   const groups = [...(primary.kind === 'server' ? groupSentences(entries) : entries.map(e => [e])), ...extras.map(e => [e])];
   const joined = g => g.map(e => e.read.text).join('\n');
+  // Every text of the image in reading order (bubbles, and in Accurate mode the text outside them): the server
+  // gets the lines before and after each sentence as context.
+  const flow = readingOrder([...entries, ...extras].map(e => ({ ...e.box, entry: e }))).map(b => b.entry);
+  const position = new Map(flow.map((e, i) => [e.id, i]));
+  const flowText = flow.map(e => e.read.text);
+  const contextFor = group => {
+    const at = group.map(e => position.get(e.id));
+    return contextAround(flowText, Math.min(...at), Math.max(...at));
+  };
   const memo = (primary.cacheKey || primary.kind) + ':';
   const cached = text => translations.get(memo + text);
   let quickDone = Promise.resolve();
@@ -155,7 +164,7 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
   const todo = [];
   for (const g of groups) {
     const text = joined(g), known = cached(text);
-    if (!(known && place(g, known))) todo.push({ text, group: g });
+    if (!(known && place(g, known))) todo.push({ text, group: g, context: contextFor(g) });
   }
 
   if (primary.kind === 'server') {
@@ -163,10 +172,10 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
     // the answer now, and the server's replace them one sentence at a time from the shared queue below.
     await quickDone;
     const finished = refine({ rank, alive, pending: todo, run: async item => {
-      const [english] = await primary.translateBatch([item.text]);
+      const [english] = await primary.translateBatch([item.text], [item.context]);
       if (!english) { failed.push(...item.group); return; }
       if (place(item.group, english)) translations.set(memo + item.text, english);
-      else return item.group.map(e => ({ text: e.read.text, group: [e] })); // lines merged: one by one, next
+      else return item.group.map(e => ({ text: e.read.text, group: [e], context: contextFor([e]) })); // lines merged: one by one, next
     } });
     finished.then(backfill).then(() => onComplete([...results.values()])).catch(() => {});
     return [...results.values()];
