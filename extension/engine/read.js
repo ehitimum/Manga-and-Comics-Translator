@@ -1,0 +1,87 @@
+// Find and read the Japanese text on one image: bubble detection → masked crops → OCR, and in Accurate mode
+// the learned detector + manga-ocr for what the heuristic missed. No translation and no extension APIs, so the
+// engine and the real-page benchmark (tests/real-pages) run exactly the same code.
+import { detectBubbles, bubbleCrop } from './bubbles.js';
+import { extractRegions, bubbleText, japaneseCount } from './regions.js';
+import { coverage, isExcluded, readingOrder } from './geometry.js';
+
+// pool: an OcrPool. accurate: the accurate.js module when Accurate mode is on and installed, else null.
+// cache: optional LRU of crop hash -> read. stats/timings: counters and milliseconds per stage, filled in.
+// Returns { candidates, entries, extras }: entries are read bubbles in reading order, extras the regions
+// Accurate mode added. Each has { box, read: { text, confidence } }.
+export async function readPage(source, {
+  pool, accurate = null, exclude = [], allowEdges = false, cache = null,
+  stats = {}, timings = {}, alive = () => true, status = () => {},
+} = {}) {
+  const bump = k => { stats[k] = (stats[k] || 0) + 1; };
+  let t = performance.now();
+  const lap = k => { const now = performance.now(); timings[k] = (timings[k] || 0) + now - t; t = now; };
+
+  status('Finding speech bubbles…');
+  const candidates = detectBubbles(source, { allowEdges });
+  lap('detect');
+  const prepared = [];
+  for (const candidate of candidates) {
+    if (isExcluded(candidate, exclude)) continue;
+    const crop = bubbleCrop(source, candidate);
+    if (crop) prepared.push({ ...crop, x: crop.bubble.x, y: crop.bubble.y, w: crop.bubble.w, h: crop.bubble.h });
+  }
+  const ordered = readingOrder(prepared);
+  lap('crop');
+
+  // Read every bubble (warm pool, crop cache), keeping reading order.
+  if (ordered.length) status(`Reading ${ordered.length} bubble${ordered.length === 1 ? '' : 's'}…`);
+  const reads = await Promise.all(ordered.map(async crop => {
+    if (!alive()) return null;
+    const key = crop.hash + (accurate ? 'a' : '');
+    let read = cache?.get(key);
+    if (read !== undefined) { bump('cacheHits'); return read; }
+    bump('ocrJobs');
+    const data = await pool.recognize(crop.canvas, crop.vertical);
+    read = bubbleText(extractRegions(data, 55, { vertical: crop.vertical }), crop.vertical);
+    if (accurate && (!read || read.confidence < 60)) {
+      // manga-ocr reads stylised manga lettering far better; prefer it when Tesseract is unsure.
+      bump('accurateJobs');
+      const second = await accurate.readText(crop.canvas).catch(() => null);
+      if (second && japaneseCount(second.text)) read = second;
+    }
+    cache?.set(key, read);
+    return read;
+  }));
+  lap('ocr');
+  const entries = ordered.map((crop, i) => ({ id: i, box: { ...crop.bubble }, read: reads[i] }))
+    .filter(e => e.read && japaneseCount(e.read.text));
+
+  // Accurate mode: the learned detector finds what the heuristic missed — grey or textured bubbles,
+  // narration and text drawn on the art — and manga-ocr reads each one.
+  const extras = [];
+  if (accurate && alive()) {
+    status('Looking for text outside bubbles…');
+    const regions = await accurate.detectRegions(source).catch(() => []);
+    const known = [...candidates, ...exclude];
+    for (const r of regions) {
+      if (r.label === 'text_bubble' || !alive()) continue;
+      if (known.some(k => coverage(r, k) > 0.3 || coverage(k, r) > 0.5)) continue;
+      // Read the text box inside a bubble when the detector found one; it is a tighter crop.
+      const inner = r.label === 'bubble' && regions.find(q => q.label === 'text_bubble' && coverage(q, r) > 0.8);
+      bump('accurateJobs');
+      const read = await accurate.readText(source, inner || r).catch(() => null);
+      if (read && japaneseCount(read.text)) {
+        extras.push({ id: 1000 + extras.length, read,
+          box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h), shape: r.label === 'bubble' ? 'ellipse' : 'rect', dark: isDark(source, r) } });
+      }
+    }
+    lap('accurate');
+  }
+  return { candidates, entries, extras };
+}
+
+// Average brightness of a region decides white-on-black overlays.
+export function isDark(source, r) {
+  const c = new OffscreenCanvas(16, 16), g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(source, r.x, r.y, r.w, r.h, 0, 0, 16, 16);
+  const d = g.getImageData(0, 0, 16, 16).data;
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+  return sum / 256 < 100;
+}
