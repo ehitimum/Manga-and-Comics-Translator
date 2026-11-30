@@ -2,15 +2,45 @@ import { dropContainers, erodeTone, glyphScale, hashBytes, orientationFromInk, r
 
 const lum = (d, i) => (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
 
+// Where to look. A page is scanned whole, scaled to `maxSide`. A tall strip (or a very wide image) scaled that
+// way would shrink its bubbles below the minimum size, so it is scanned in overlapping tiles 1.5× its short
+// side long, each overlapping the next by half: a bubble up to 0.75× the strip's width tall is whole in one.
+export function detectionTiles(width, height, maxSide = 1200) {
+  const long = Math.max(width, height), short = Math.min(width, height);
+  if (long <= maxSide || long <= short * 2) return [{ x: 0, y: 0, w: width, h: height }];
+  const length = Math.round(short * 1.5), stride = Math.round(short * 0.75);
+  const starts = [];
+  for (let at = 0; at + length < long; at += stride) starts.push(at);
+  starts.push(long - length);
+  return starts.map(at => (height >= width ? { x: 0, y: at, w: width, h: length } : { x: at, y: 0, w: length, h: height }));
+}
+
+const iou = (a, b) => {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x), h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? (w * h) / (a.w * a.h + b.w * b.h - w * h) : 0;
+};
+
 // Find enclosed light (or dark) interiors. Each candidate keeps its per-row spans so the OCR crop
 // can be masked to the bubble's real shape instead of a fixed rectangle.
 // allowEdges: keep bubbles cut by one image edge (a screen capture), flagged `partial`.
 export function detectBubbles(image, { maxSide = 1200, limit = 24, allowEdges = false } = {}) {
-  const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
-  const canvas = new OffscreenCanvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
+  const tiles = detectionTiles(image.width, image.height, maxSide);
+  const found = [];
+  for (const tile of tiles) {
+    // Overlapping tiles see the same bubble whole; keep it once.
+    for (const c of detectInTile(image, tile, { maxSide, allowEdges })) if (!found.some(f => iou(f, c) > 0.6)) found.push(c);
+  }
+  return dropContainers(found).sort((a, b) => b.w * b.h - a.w * a.h).slice(0, limit * Math.ceil(tiles.length / 2));
+}
+
+function detectInTile(image, tile, { maxSide, allowEdges }) {
+  const scale = Math.min(1, maxSide / Math.max(tile.w, tile.h));
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(tile.w * scale)), Math.max(1, Math.round(tile.h * scale)));
   const { width, height } = canvas;
   const context = canvas.getContext('2d', { willReadFrequently: true });
-  context.drawImage(image, 0, 0, width, height);
+  context.drawImage(image, tile.x, tile.y, tile.w, tile.h, 0, 0, width, height);
+  // A tile side inside the image cuts bubbles that the neighbouring tile sees whole.
+  const inner = { left: tile.x > 0, top: tile.y > 0, right: tile.x + tile.w < image.width, bottom: tile.y + tile.h < image.height };
   const { data } = context.getImageData(0, 0, width, height);
   const total = width * height;
   const raw = new Uint8Array(total);
@@ -35,7 +65,9 @@ export function detectBubbles(image, { maxSide = 1200, limit = 24, allowEdges = 
     const w = right - left + 1, h = bottom - top + 1;
     // Edge = cut off by the image border. Captures may keep one cut edge (the text is often still whole);
     // the bubble is re-read once it is fully on screen.
-    const edges = (left === 0) + (top === 0) + (right === width - 1) + (bottom === height - 1);
+    const atLeft = left === 0, atTop = top === 0, atRight = right === width - 1, atBottom = bottom === height - 1;
+    if ((atLeft && inner.left) || (atTop && inner.top) || (atRight && inner.right) || (atBottom && inner.bottom)) continue;
+    const edges = atLeft + atTop + atRight + atBottom;
     if (size < 400 || w < 25 || h < 25 || size / (w * h) < 0.4 || edges > (allowEdges ? 1 : 0) ||
         size > total * (edges ? 0.15 : 0.35)) continue;
     const spans = new Int32Array(h * 2).fill(-1);
@@ -49,17 +81,17 @@ export function detectBubbles(image, { maxSide = 1200, limit = 24, allowEdges = 
     for (let r = 0; r < h; r++) if (spans[r * 2] >= 0) filled += spans[r * 2 + 1] - spans[r * 2] + 1;
     if (filled / (w * h) < (edges ? 0.65 : 0.58)) continue;
     found.push({
-      x: left / scale, y: top / scale, w: w / scale, h: h / scale,
-      left, top, sw: w, sh: h, spans, scale, dark: tone === 2, shape: shapeOf(filled / (w * h)), partial: edges > 0,
+      x: tile.x + left / scale, y: tile.y + top / scale, w: w / scale, h: h / scale,
+      left, top, sw: w, sh: h, spans, scale, ox: tile.x, oy: tile.y, dark: tone === 2, shape: shapeOf(filled / (w * h)), partial: edges > 0,
     });
   }
-  return dropContainers(found).sort((a, b) => b.w * b.h - a.w * a.h).slice(0, limit);
+  return found;
 }
 
 // Masked, padded, inverted-if-dark, glyph-normalised crop of one candidate.
 // Returns null when the bubble holds no ink.
 export function bubbleCrop(source, b, { pad = 16, minInk = 0.004 } = {}) {
-  const s = b.scale;
+  const s = b.scale, ox = b.ox || 0, oy = b.oy || 0; // spans are in the detection tile's scaled pixels
   const X = Math.floor(b.x), Y = Math.floor(b.y), W = Math.ceil(b.w), H = Math.ceil(b.h);
   const canvas = new OffscreenCanvas(W + pad * 2, H + pad * 2);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -69,8 +101,8 @@ export function bubbleCrop(source, b, { pad = 16, minInk = 0.004 } = {}) {
     const x0 = b.spans[r * 2], x1 = b.spans[r * 2 + 1];
     if (x0 < 0) continue;
     // Spans come from the eroded mask, so they already sit a pixel inside the outline.
-    const sx = Math.floor(x0 / s), ex = Math.ceil((x1 + 1) / s);
-    const sy = Math.floor((b.top + r) / s), ey = Math.ceil((b.top + r + 1) / s);
+    const sx = ox + Math.floor(x0 / s), ex = ox + Math.ceil((x1 + 1) / s);
+    const sy = oy + Math.floor((b.top + r) / s), ey = oy + Math.ceil((b.top + r + 1) / s);
     if (ex > sx) ctx.drawImage(source, sx, sy, ex - sx, ey - sy, sx - X + pad, sy - Y + pad, ex - sx, ey - sy);
   }
   if (b.dark) {
