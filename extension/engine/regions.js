@@ -40,3 +40,49 @@ export function removeOverlaps(regions) {
   }
   return kept;
 }
+
+// Does this bubble's sentence carry on into the next bubble? True after a comma, ellipsis or dash, or a
+// connective (…で, …けど, …から); false after closing punctuation. Endings that often finish a line on their
+// own (ちょっと, いや, 私も, ほら, だけ) don't count.
+const CLOSING = /[。！？!?」』）)♪]$/u;
+const CONTINUING = /([、,…‥—―]|けど|けれど|から|ので|のに|たら|なら|[でがはをにてば])$/u;
+export function continues(text) {
+  const t = (text || '').trim();
+  return !!t && !CLOSING.test(t) && CONTINUING.test(t);
+}
+
+// Join consecutive bubbles (in reading order) whose sentence continues, if they are close together.
+// Entries: { box: {x,y,w,h}, read: {text} }. Returns arrays of entries; at most `max` bubbles per group.
+export function groupSentences(entries, { max = 3, reach = 2.5 } = {}) {
+  const near = (a, b) => {
+    const dx = (a.x + a.w / 2) - (b.x + b.w / 2), dy = (a.y + a.h / 2) - (b.y + b.h / 2);
+    return Math.hypot(dx, dy) <= reach * Math.max(a.w, a.h, b.w, b.h);
+  };
+  const groups = [];
+  for (const e of entries) {
+    const last = groups.at(-1), prev = last?.at(-1);
+    if (prev && last.length < max && continues(prev.read.text) && near(prev.box, e.box)) last.push(e);
+    else groups.push([e]);
+  }
+  return groups;
+}
+
+// A sentence over several bubbles is translated as lines, one per bubble. Returns one English line per
+// bubble ('' where that bubble failed), or null when the lines don't match up; the caller then translates
+// those bubbles one by one. Never guesses where to cut, so text can't drift into the wrong bubble.
+export function splitLines(english, count) {
+  const lines = String(english ?? '').split('\n').map(s => s.trim());
+  if (lines.length === count) return lines;
+  const filled = lines.filter(Boolean);
+  return filled.length === count ? filled : null;
+}
+
+// "タケル = Takeru" per line → { タケル: 'Takeru' }. Lines without "=" or with an empty side are ignored.
+export function parseGlossary(text = '') {
+  const out = {};
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = line.match(/^\s*([^=#\s][^=#]*?)\s*=\s*(.+?)\s*$/);
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
+}

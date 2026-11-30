@@ -6,10 +6,11 @@ From a source checkout, run `npm ci --ignore-scripts` and `npm run build`. Then 
 
 1. Open a Japanese manga page and click **Translate page** in the popup, or press **Alt+Shift+T**. English appears inside each bubble, fitted to its shape, and stays aligned while you scroll, zoom or resize.
 2. Use **Show original** (popup, floating button or **Alt+Shift+O**) to compare.
-3. Turn on **Auto-translate on scroll** (or **Alt+Shift+A**) for long strips. New bubbles are translated when scrolling stops, and images below the screen are read ahead, so they are usually ready when you get there. Already-translated bubbles come from a cache.
-4. **Always translate on this site** in the popup asks for that site's permission once. After that, every chapter on the site translates on load.
-5. If a site hides or deletes the overlay, use **Snapshot view** in the popup. It opens the last capture with its translation in a separate tab.
-6. Optional: **Settings → Accurate mode** downloads PP-OCRv5 (about 19 MB, Apache-2.0, checksum-verified). It re-reads unclear bubbles and finds text outside bubbles, at some cost in speed.
+3. Translation works in two steps. First, the page's own images are translated in full: the visible page and the next 5 below, so pages are usually ready before you reach them. Then a screenshot of the screen covers anything else. If a site serves its images from another server, the popup shows **Allow whole-page translation**; until you allow it, only the visible screen is translated.
+4. Turn on **Auto-translate on scroll** (or **Alt+Shift+A**) for long strips. New bubbles are translated when scrolling stops, and images below the screen are read ahead, so they are usually ready when you get there. Already-translated bubbles come from a cache.
+5. **Always translate on this site** in the popup asks for that site's permission once. After that, every chapter on the site translates on load.
+6. If a site hides or deletes the overlay, use **Snapshot view** in the popup. It opens the last capture with its translation in a separate tab.
+7. Optional: **Settings → Accurate mode** downloads a comic text detector and manga-ocr (about 128 MB, Apache-2.0, checksum-verified). manga-ocr re-reads unclear bubbles, and the detector finds grey bubbles, narration and text drawn on the art. It costs about 0.3 s per screen plus 0.3–0.4 s per extra bubble on a 4-core CPU.
 
 **How it works.**
 - Manga images are read directly from the page when the site allows it; otherwise the visible tab is captured.
@@ -17,6 +18,8 @@ From a source checkout, run `npm ci --ignore-scripts` and `npm run build`. Then 
 - Translation uses Chrome's built-in translator when available. Clicking Translate in the popup starts Chrome's Japanese language-pack download if it is missing. The fallback is a local OPUS-MT model.
 - Overlays live in the browser's top layer, so they stay above fullscreen readers, dialogs and high z-index layers, and let clicks through.
 - Pixels and text stay on the device. [Chrome Translator API](https://developer.chrome.com/docs/ai/translator-api) · [OPUS-MT model and license](https://huggingface.co/Helsinki-NLP/opus-mt-ja-en)
+
+**Better translations on your own PC:** [`server/translator`](server/translator/README.md) runs Google's TranslateGemma-4B translation model locally (or the smaller CAT-Translate-0.8B). It translates whole sentences across bubbles and uses your list of names. Start it with one script, then turn it on in Settings.
 
 Tests and benchmarks: see [docs/Benchmarks.md](docs/Benchmarks.md). Model choices: see [docs/Accurate-Mode.md](docs/Accurate-Mode.md).
 

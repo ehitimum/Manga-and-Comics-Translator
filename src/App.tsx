@@ -4,7 +4,7 @@ import { RECOMMENDED_OLLAMA_MODELS, RECOMMENDED_GEMINI_MODELS } from './lib/type
 import { ProviderSelector } from './components/ProviderSelector';
 import { ConnectionTester } from './components/ConnectionTester';
 import { Card, CardHeader, Toggle, TextField, Select } from './components/ui';
-import { AccurateModeToggle, AutoSites } from './components/Behavior';
+import { AccurateModeToggle, AutoSites, TranslatorServerCard } from './components/Behavior';
 
 export default function App() {
   const { settings, loading, update } = useSettings();
@@ -186,7 +186,15 @@ pip install -r requirements.txt
 uvicorn app:app --port 8001`}
                     </pre>
                   </div>
-                  <ConnectionTester provider="local" />
+                  <ConnectionTester
+                    provider="local"
+                    onTranslatorServer={() => update({
+                      provider: 'browser',
+                      translatorServer: true,
+                      translatorServerUrl: settings.localServerUrl,
+                      localServerUrl: 'http://localhost:8001',
+                    })}
+                  />
                 </div>
               </Card>
             </motion.section>
@@ -208,6 +216,7 @@ uvicorn app:app --port 8001`}
                 description="Translate newly visible bubbles when scrolling stops, and read ahead in long strips."
               />
               <AccurateModeToggle enabled={settings.accurateMode} onChange={(v) => update({ accurateMode: v })} />
+              <TranslatorServerCard enabled={settings.translatorServer} url={settings.translatorServerUrl} glossary={settings.glossary} update={update} />
               <AutoSites sites={settings.autoSites} />
             </div>
           </Card>

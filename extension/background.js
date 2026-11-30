@@ -12,6 +12,7 @@ import { translateWithOllama, testOllama } from './providers/ollama.js';
 import { translateWithLocalServer, testLocalServer } from './providers/localServer.js';
 import { translateWithGemini, testGemini } from './providers/gemini.js';
 import { ocrCache, modelUrl, models } from './reader/models.js';
+import { parseGlossary } from './engine/regions.js';
 
 export const DEFAULT_SETTINGS = {
   provider: 'browser',
@@ -23,6 +24,9 @@ export const DEFAULT_SETTINGS = {
   autoMode: false,
   accurateMode: false,
   autoSites: [],
+  translatorServer: false,
+  translatorServerUrl: 'http://127.0.0.1:8687',
+  glossary: '',
 };
 const ENGINE_URL = 'engine/automatic.html';
 
@@ -45,6 +49,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   switch (request.action) {
     case 'capture_and_translate': return reply(captureAndTranslate(sender, request));
     case 'translate_source_image': return reply(translateSourceImage(sender, request));
+    case 'translation_focus':
+      if (sender.tab?.id >= 0) sendToEngine({ action: 'engine_focus', tabId: sender.tab.id, pageId: request.pageId, keys: request.keys });
+      return;
     case 'page_translation_status':
     case 'page_translation_result':
       if (fromEngine && request.tabId >= 0) chrome.tabs.sendMessage(request.tabId, request, { frameId: 0 }).catch(() => {});
@@ -64,7 +71,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 // ------------------------------------------------------------ engine
 
-async function ensureEngine() {
+// One creation at a time; callers that arrive meanwhile wait for the same document.
+let creatingEngine = null;
+function ensureEngine() {
+  creatingEngine ??= createEngine().finally(() => { creatingEngine = null; });
+  return creatingEngine;
+}
+async function createEngine() {
   const contexts = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [chrome.runtime.getURL(ENGINE_URL)] });
   if (!contexts.length) {
     try {
@@ -76,13 +89,31 @@ async function ensureEngine() {
 }
 
 async function engineSettings() {
-  const { accurateMode = false, debugEchoTranslator = false } = await chrome.storage.local.get(['accurateMode', 'debugEchoTranslator']);
-  return { accurateMode, debugEchoTranslator };
+  const s = await chrome.storage.local.get(['accurateMode', 'debugEchoTranslator', 'translatorServer', 'translatorServerUrl', 'glossary']);
+  return {
+    accurateMode: !!s.accurateMode, debugEchoTranslator: !!s.debugEchoTranslator,
+    translatorServer: !!s.translatorServer, translatorServerUrl: s.translatorServerUrl || DEFAULT_SETTINGS.translatorServerUrl,
+    glossary: parseGlossary(s.glossary),
+  };
 }
+
+// A new offscreen document needs a moment before its module registers a listener: retry until it answers.
+// Only if the engine is already running: focus updates and tab closes don't need to start it.
+const sendToEngine = message => chrome.runtime.sendMessage(message).catch(() => {});
+chrome.tabs.onRemoved.addListener(tabId => sendToEngine({ action: 'engine_focus', tabId, pageId: 'closed', keys: [] }));
 
 async function forwardToEngine(message) {
   await ensureEngine();
-  return chrome.runtime.sendMessage({ ...message, settings: await engineSettings() });
+  const full = { ...message, settings: await engineSettings() };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await chrome.runtime.sendMessage(full);
+      if (response !== undefined || attempt >= 30) return response;
+    } catch (error) {
+      if (!/Receiving end does not exist/i.test(error.message) || attempt >= 30) throw error;
+    }
+    await sleep(100);
+  }
 }
 
 async function warmEngine() {
@@ -129,7 +160,7 @@ async function translateSourceImage(sender, request) {
   if (provider !== 'browser') return { error: 'unsupported' };
   const response = await forwardToEngine({
     action: 'translate_image', tabId: sender.tab.id, url: request.url, width: request.width,
-    height: request.height, imageKey: request.imageKey, priority: request.priority ?? 0,
+    height: request.height, imageKey: request.imageKey, priority: request.priority ?? 0, pageId: request.pageId,
   });
   return response || { error: 'No response from the engine.' };
 }
@@ -167,10 +198,28 @@ async function testConnection(provider) {
     if (provider === 'ollama') return await testOllama(settings);
     if (provider === 'local') return await testLocalServer(settings);
     if (provider === 'gemini') return await testGemini(settings);
+    if (provider === 'translator') return await testTranslatorServer(settings);
     throw new Error(`Unknown provider: ${provider}`);
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
+}
+
+async function testTranslatorServer(settings) {
+  const url = (settings.translatorServerUrl || '').replace(/\/$/, '');
+  let body;
+  try {
+    body = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) })).json();
+  } catch {
+    return { ok: false, error: 'Translation server not running. Start it with server/translator/start.ps1 (Windows) or start.sh.' };
+  }
+  if (body?.name !== 'mtp-translator') return { ok: false, error: 'Something else is running at that address.' };
+  if (body.ready) {
+    const speed = body.speed ? ` · about ${body.speed.seconds_per_bubble} s per bubble${body.speed.device ? ` on the ${body.speed.device}` : ''}` : '';
+    return { ok: true, message: `${body.model} ready${body.backend ? ` (${body.backend})` : ''}${speed}` };
+  }
+  // The server stays up when the model can't start, so it can say why here.
+  return { ok: false, error: body.error ? `The translation server could not start the model: ${body.error}` : 'The server is still loading the model.' };
 }
 
 // ------------------------------------------------------------ snapshot view

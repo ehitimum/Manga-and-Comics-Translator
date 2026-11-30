@@ -68,7 +68,7 @@ export function useSettings(): {
 /**
  * Ask the background service worker to test a provider's connection.
  */
-export function testConnection(provider: Settings['provider']) {
+export function testConnection(provider: Settings['provider'] | 'translator') {
   return new Promise<import('./types').ConnectionTestResult>((resolve) => {
     chrome.runtime.sendMessage({ action: 'test_connection', provider }, (res) => {
       if (chrome.runtime.lastError) {
