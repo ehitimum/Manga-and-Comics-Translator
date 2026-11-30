@@ -53,18 +53,20 @@ function score(results, gt) {
     fp: results.filter(r => !gt.some(g => inside(r, g))).length };
 }
 
-async function capturePage(browser, port, dpr, fixture = 'manga-page.html') {
+async function capturePage(browser, port, dpr, fixture = 'manga-page.html', { fullPage = false } = {}) {
   const p = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: dpr });
   await p.goto(`http://127.0.0.1:${port}/fixtures/${fixture}`);
   await p.evaluate(() => document.fonts.ready);
-  const png = await p.screenshot();
-  // Hard-page bubbles count even when cut off: their text is fully on screen. Boxes are clipped to the screen.
-  const gt = await p.evaluate(([dpr, all]) => [...document.querySelectorAll('[data-gt]')].map(el => {
+  const png = await p.screenshot({ fullPage });
+  // Hard-page bubbles count even when cut off: their text is fully on screen. Boxes are clipped to the screen
+  // (to the whole page with fullPage).
+  const gt = await p.evaluate(([dpr, all, fullPage]) => [...document.querySelectorAll('[data-gt]')].map(el => {
     const r = el.getBoundingClientRect();
-    const full = el.classList.contains('bubble') && (all || (r.bottom <= innerHeight && r.top >= 0));
-    const top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+    const bottomEdge = fullPage ? document.documentElement.scrollHeight : innerHeight;
+    const full = el.classList.contains('bubble') && (all || (r.bottom <= bottomEdge && r.top >= 0));
+    const top = Math.max(0, r.top), bottom = Math.min(bottomEdge, r.bottom);
     return { text: el.dataset.gt, full, x: r.left * dpr, y: top * dpr, w: r.width * dpr, h: (bottom - top) * dpr };
-  }), [dpr, fixture !== 'manga-page.html']);
+  }), [dpr, fixture !== 'manga-page.html', fullPage]);
   await p.close();
   return { png, gt };
 }
@@ -101,6 +103,24 @@ async function engineBench(browser, port) {
     if (process.env.MTP_DEBUG) console.log('   ', JSON.stringify(r.results.map(x => [x.text, Math.round(x.confidence), x.runs?.join(',')])));
     console.log(`  hard page DPR ${dpr}: ${Math.round(r.total)} ms; read ${s.read}/${s.of} (${s.sims.map(v => v.toFixed(2)).join(' ')}); false positives ${s.fp}`);
     check(`engine hard page DPR ${dpr}: all 4 difficult bubbles read`, s.read === 4, `${s.read}/${s.of}`);
+  }
+  // A webtoon-style strip: the whole page twelve times, one under another, as one 1280 × ~10900 image.
+  {
+    const copies = 12;
+    const { png, gt } = await capturePage(browser, port, 1, 'manga-page.html', { fullPage: true });
+    const strip = await page.evaluate(async ([b64, copies]) => {
+      const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
+      const c = new OffscreenCanvas(img.naturalWidth, img.naturalHeight * copies), g = c.getContext('2d');
+      for (let i = 0; i < copies; i++) g.drawImage(img, 0, i * img.naturalHeight);
+      const blob = await c.convertToBlob({ type: 'image/png' });
+      return { url: URL.createObjectURL(blob), height: img.naturalHeight };
+    }, [png.toString('base64'), copies]);
+    const stripGt = Array.from({ length: copies }, (_, i) => gt.map(g => ({ ...g, y: g.y + i * strip.height }))).flat();
+    const r = await page.evaluate(url => engineBench.run(url), strip.url);
+    const s = score(r.results, stripGt);
+    console.log(`  tall strip 1280×${strip.height * copies}: ${Math.round(r.total)} ms (detect ${Math.round(r.t.detect)}); read ${s.read}/${s.of}, mean ${s.mean.toFixed(2)}, false positives ${s.fp}`);
+    check('engine tall strip: ≥ 90% of bubbles read', s.read >= s.of * 0.9, `${s.read}/${s.of}`);
+    check('engine tall strip: no false positives', s.fp === 0, String(s.fp));
   }
   await page.evaluate(() => engineBench.close());
   await page.close();

@@ -5,7 +5,7 @@ Run `npm run build` first.
 | Command | What it does |
 | --- | --- |
 | `npm test` | Node unit tests: geometry, OCR text assembly, translation batching, model decoding, text fitting, real-page scoring. |
-| `npm run bench` | Engine benchmark on the synthetic manga page (`tests/e2e/fixtures/manga-page.html`) at DPR 2 and 1. |
+| `npm run bench` | Engine benchmark on the synthetic manga page (`tests/e2e/fixtures/manga-page.html`) at DPR 2 and 1, the hard-case page, and the page twelve times as one tall webtoon-style strip. |
 | `npm run test:e2e` | Benchmark plus the extension suites: hostile pages, capture and source-image pipelines, 5-page read-ahead, partial-bubble replacement, blocked image hosts, cache, auto mode, snapshot view, always-translate sites, extension pages. |
 | `node tests/e2e/run.mjs --accurate` | Also downloads Accurate mode (128 MB from Hugging Face) and checks it, including text outside bubbles. |
 | `npm run bench:real` | Real-page benchmark: detection and reading scored on your own pages against checked ground truth, compared with the previous run. See [tests/real-pages/README.md](../tests/real-pages/README.md). |
