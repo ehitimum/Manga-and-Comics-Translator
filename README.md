@@ -19,6 +19,8 @@ From a source checkout, run `npm ci --ignore-scripts` and `npm run build`. Then 
 - Overlays live in the browser's top layer, so they stay above fullscreen readers, dialogs and high z-index layers, and let clicks through.
 - Pixels and text stay on the device. [Chrome Translator API](https://developer.chrome.com/docs/ai/translator-api) · [OPUS-MT model and license](https://huggingface.co/Helsinki-NLP/opus-mt-ja-en)
 
+**Better translations on your own PC:** [`server/translator`](server/translator/README.md) runs the small CAT-Translate-0.8B model locally. It translates whole sentences across bubbles and uses your list of names. Start it with one script, then turn it on in Settings.
+
 Tests and benchmarks: see [docs/Benchmarks.md](docs/Benchmarks.md). Model choices: see [docs/Accurate-Mode.md](docs/Accurate-Mode.md).
 
 The [GitHub wiki](https://github.com/ehitimum/Manga-and-Comics-Translator/wiki/Development-Roadmap) and [repository roadmap](docs/Development-Roadmap.md) track release history and phase acceptance checks.

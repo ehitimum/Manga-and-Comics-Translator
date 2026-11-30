@@ -61,6 +61,13 @@ async function loadSettingsAndProbe() {
     chrome.runtime.sendMessage({ action: 'engine_warm' }).catch(() => {}); // start OCR workers while the user decides
     const availability = globalThis.Translator ? await Translator.availability(languagePair).catch(() => 'unavailable') : 'unavailable';
     setStatus('ok', 'Japanese → English · On this device');
+    const { translatorServer } = await chrome.storage.local.get('translatorServer');
+    if (translatorServer) {
+      chrome.runtime.sendMessage({ action: 'test_connection', provider: 'translator' }).then(res => {
+        if (res?.ok) setStatus('ok', `Japanese → English · ${res.message}`);
+        else setStatus('warn', res?.error || 'Translation server not running');
+      }).catch(() => {});
+    }
     hint.textContent = availability === 'available' ? 'Ready. Shortcut: Alt+Shift+T.'
       : availability === 'unavailable' ? 'First use downloads an offline translation model (about 115 MB).'
       : "First use downloads Chrome's Japanese language pack.";

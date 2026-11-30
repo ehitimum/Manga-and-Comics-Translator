@@ -65,6 +65,64 @@ export async function getTranslator(status = () => {}, { test = false } = {}) {
   return keepAlive(current);
 }
 
+// ---- Local translation server (server/translator, CAT-Translate-0.8B): context-aware sentences, glossary.
+let serverHealth = { url: null, ok: false, at: 0 };
+export async function serverReady(url) {
+  if (serverHealth.url === url && Date.now() - serverHealth.at < 30000) return serverHealth.ok;
+  let ok = false;
+  try {
+    const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2500) });
+    const body = await r.json();
+    ok = body?.name === 'mtp-translator' && body.ready === true;
+  } catch {}
+  serverHealth = { url, ok, at: Date.now() };
+  return ok;
+}
+
+export function serverTranslator(url, glossary = {}) {
+  return {
+    kind: 'server',
+    // Returns one translation per text, or null where the server rejected its own output.
+    async translateBatch(texts) {
+      try {
+        const r = await fetch(`${url}/translate`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: texts.map((text, i) => ({ id: String(i), text })), glossary }),
+          signal: AbortSignal.timeout(120000),
+        });
+        if (!r.ok) throw Error(`Translation server returned ${r.status}`);
+        const body = await r.json();
+        return texts.map((_, i) => { const hit = body.results?.find(x => x.id === String(i)); return hit?.ok ? hit.text : null; });
+      } catch (error) {
+        serverHealth.ok = false; serverHealth.at = Date.now();
+        console.warn('Translation server failed:', error);
+        return texts.map(() => null);
+      }
+    },
+    close: async () => {},
+  };
+}
+
+// The Chrome translator if it is ready right now (never triggers the OPUS-MT download).
+export async function chromeIfReady() {
+  if (!globalThis.Translator || await Translator.availability(languagePair).catch(() => 'unavailable') !== 'available') return null;
+  if (current?.kind === 'chrome') return keepAlive(current);
+  const t = await chromeTranslator(() => {});
+  if (t && !current) current = t;
+  return t ? keepAlive(t) : null;
+}
+
+// Which translators a page uses: `primary` for whole sentences, optional `fast` for an instant first pass.
+export async function chooseTranslators(settings = {}, status = () => {}) {
+  if (settings.debugEchoTranslator) return { primary: echo, fast: null };
+  if (settings.translatorServer && settings.translatorServerUrl) {
+    const url = settings.translatorServerUrl.replace(/\/$/, '');
+    if (await serverReady(url)) return { primary: serverTranslator(url, settings.glossary || {}), fast: await chromeIfReady() };
+    status('Translation server not reachable · using the built-in translator');
+  }
+  return { primary: await getTranslator(status), fast: null };
+}
+
 // Kept for callers that expect the old one-text API.
 export async function createPageTranslator(status) {
   const t = await getTranslator(status);

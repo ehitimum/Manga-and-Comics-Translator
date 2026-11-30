@@ -12,6 +12,9 @@ export interface Settings {
   autoMode: boolean;
   accurateMode: boolean;
   autoSites: string[];
+  translatorServer: boolean;
+  translatorServerUrl: string;
+  glossary: string;
 }
 
 export interface ConnectionTestResult {
@@ -37,6 +40,9 @@ export const DEFAULT_SETTINGS: Settings = {
   autoMode: false,
   accurateMode: false,
   autoSites: [],
+  translatorServer: false,
+  translatorServerUrl: 'http://127.0.0.1:8687',
+  glossary: '',
 };
 
 export const RECOMMENDED_OLLAMA_MODELS = [

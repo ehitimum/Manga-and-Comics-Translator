@@ -40,3 +40,62 @@ export function removeOverlaps(regions) {
   }
   return kept;
 }
+
+// Does this bubble's sentence carry on into the next bubble? True after a comma, ellipsis or dash, or a
+// connective particle (…で, …けど, …から); false after closing punctuation.
+const CLOSING = /[。！？!?」』）)♪]$/u;
+const CONTINUING = /([、,…‥—―]|[でがはをにとてもやけばらし])$/u;
+export function continues(text) {
+  const t = (text || '').trim();
+  return !!t && !CLOSING.test(t) && CONTINUING.test(t);
+}
+
+// Join consecutive bubbles (in reading order) whose sentence continues, if they are close together.
+// Entries: { box: {x,y,w,h}, read: {text} }. Returns arrays of entries; at most `max` bubbles per group.
+export function groupSentences(entries, { max = 3, reach = 2.5 } = {}) {
+  const near = (a, b) => {
+    const dx = (a.x + a.w / 2) - (b.x + b.w / 2), dy = (a.y + a.h / 2) - (b.y + b.h / 2);
+    return Math.hypot(dx, dy) <= reach * Math.max(a.w, a.h, b.w, b.h);
+  };
+  const groups = [];
+  for (const e of entries) {
+    const last = groups.at(-1), prev = last?.at(-1);
+    if (prev && last.length < max && continues(prev.read.text) && near(prev.box, e.box)) last.push(e);
+    else groups.push([e]);
+  }
+  return groups;
+}
+
+// Split one English translation back over the bubbles it came from, in proportion to each bubble's
+// Japanese length, preferring breaks after punctuation.
+export function splitTranslation(english, weights) {
+  if (weights.length < 2) return [english];
+  const words = english.split(/\s+/).filter(Boolean);
+  if (words.length < weights.length) return [english, ...weights.slice(1).map(() => '…')];
+  const total = weights.reduce((s, w) => s + w, 0);
+  const cuts = [];
+  let acc = 0, prev = 0;
+  for (let k = 0; k < weights.length - 1; k++) {
+    acc += weights[k];
+    const ideal = Math.round(words.length * acc / total);
+    let best = Math.min(Math.max(ideal, prev + 1), words.length - (weights.length - 1 - k));
+    for (let d = 0; d <= 3; d++) {
+      const hit = [best + d, best - d].find(i => i > prev && i < words.length - (weights.length - 2 - k) &&
+        /[,.;:!?…—]$/.test(words[i - 1]));
+      if (hit) { best = hit; break; }
+    }
+    cuts.push(best);
+    prev = best;
+  }
+  return [0, ...cuts].map((start, i) => words.slice(start, cuts[i] ?? words.length).join(' '));
+}
+
+// "タケル = Takeru" per line → { タケル: 'Takeru' }. Lines without "=" or with an empty side are ignored.
+export function parseGlossary(text = '') {
+  const out = {};
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = line.match(/^\s*([^=#\s][^=#]*?)\s*=\s*(.+?)\s*$/);
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
+}

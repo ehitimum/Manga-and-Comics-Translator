@@ -1,11 +1,11 @@
 import { detectBubbles, bubbleCrop } from './bubbles.js';
 import { OcrPool } from './ocr.js';
-import { extractRegions, bubbleText, japaneseCount } from './regions.js';
+import { extractRegions, bubbleText, japaneseCount, groupSentences, splitTranslation } from './regions.js';
 import { coverage, isExcluded, LRU, readingOrder } from './geometry.js';
-import { getTranslator, translationQueue } from '../providers/pageTranslation.js';
+import { chooseTranslators, getTranslator, translationQueue } from '../providers/pageTranslation.js';
 import * as accurate from './accurate.js';
 
-export const ENGINE_VERSION = 'e4';
+export const ENGINE_VERSION = 'e5';
 const pool = new OcrPool();
 const crops = new LRU(500);            // crop hash -> { text, confidence } (OCR result)
 const translations = new LRU(1000);    // Japanese text -> English
@@ -67,7 +67,8 @@ async function pumpImages() {
   imageRunning = false;
 }
 async function translateImage(req) {
-  const cacheKey = [req.url, req.width, req.height, ENGINE_VERSION, req.settings?.accurateMode ? 'a' : 'f', req.settings?.debugEchoTranslator ? 't' : ''].join('|');
+  const cacheKey = [req.url, req.width, req.height, ENGINE_VERSION, req.settings?.accurateMode ? 'a' : 'f', req.settings?.debugEchoTranslator ? 't' : '',
+    req.settings?.translatorServer ? 's' : '', JSON.stringify(req.settings?.glossary || {})].join('|');
   const hit = await idb('get', cacheKey).catch(() => null);
   if (hit) { stats.imageCacheHits++; return { results: hit, cached: true }; }
   let response;
@@ -105,46 +106,41 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false } = {}
   }
   const ordered = readingOrder(prepared);
   const useAccurate = settings.accurateMode && await accurate.isInstalled().catch(() => false);
-  const translator = await getTranslator(status, { test: settings.debugEchoTranslator });
-  const results = [];
-  let id = 0;
-  const queue = translationQueue(translator, (item, english) => {
+  const { primary, fast } = await chooseTranslators(settings, status);
+  const results = new Map(); // id -> latest result for this image
+  const publish = (entry, english, refined) => {
     const text = (english || '').trim();
-    if (!text || text === item.text) return;
-    translations.set(translator.kind + ':' + item.text, text);
-    const result = { ...item.box, id: item.id, text, source: item.text, automatic: true };
-    results.push(result);
-    if (alive()) emit(result);
-  });
-  const deliver = (box, read) => {
-    if (!read || !japaneseCount(read.text) || !alive()) return;
-    const item = { id: id++, text: read.text, box };
-    const known = translations.get(translator.kind + ':' + read.text);
-    if (known) { const result = { ...box, id: item.id, text: known, source: read.text, automatic: true }; results.push(result); emit(result); }
-    else queue.push(item);
+    if (!text || text === entry.read.text || !alive()) return;
+    const result = { ...entry.box, id: entry.id, text, source: entry.read.text, automatic: true, ...(refined ? { refined: true } : {}) };
+    results.set(entry.id, result);
+    emit(result);
   };
+
+  // 1. Read every bubble (fast: warm pool, crop cache), keeping reading order.
   if (ordered.length) status(`Reading ${ordered.length} bubble${ordered.length === 1 ? '' : 's'}…`);
-  await Promise.all(ordered.map(async crop => {
-    if (!alive()) return;
+  const reads = await Promise.all(ordered.map(async crop => {
+    if (!alive()) return null;
     const key = crop.hash + (useAccurate ? 'a' : '');
     let read = crops.get(key);
-    if (read !== undefined) stats.cacheHits++;
-    else {
-      stats.ocrJobs++;
-      const data = await pool.recognize(crop.canvas, crop.vertical);
-      read = bubbleText(extractRegions(data, 55), crop.vertical);
-      if (useAccurate && (!read || read.confidence < 60)) {
-        // manga-ocr reads stylised manga lettering far better; prefer it when Tesseract is unsure.
-        stats.accurateJobs++;
-        const second = await accurate.readText(crop.canvas).catch(() => null);
-        if (second && japaneseCount(second.text)) read = second;
-      }
-      crops.set(key, read);
+    if (read !== undefined) { stats.cacheHits++; return read; }
+    stats.ocrJobs++;
+    const data = await pool.recognize(crop.canvas, crop.vertical);
+    read = bubbleText(extractRegions(data, 55), crop.vertical);
+    if (useAccurate && (!read || read.confidence < 60)) {
+      // manga-ocr reads stylised manga lettering far better; prefer it when Tesseract is unsure.
+      stats.accurateJobs++;
+      const second = await accurate.readText(crop.canvas).catch(() => null);
+      if (second && japaneseCount(second.text)) read = second;
     }
-    deliver({ ...crop.bubble }, read);
+    crops.set(key, read);
+    return read;
   }));
+  const entries = ordered.map((crop, i) => ({ id: i, box: { ...crop.bubble }, read: reads[i] }))
+    .filter(e => e.read && japaneseCount(e.read.text));
+
   // Accurate mode: the learned detector finds what the heuristic missed — grey or textured bubbles,
   // narration and text drawn on the art — and manga-ocr reads each one.
+  const extras = [];
   if (useAccurate && alive()) {
     status('Looking for text outside bubbles…');
     const regions = await accurate.detectRegions(source).catch(() => []);
@@ -154,14 +150,49 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false } = {}
       if (known.some(k => coverage(r, k) > 0.3 || coverage(k, r) > 0.5)) continue;
       // Read the text box inside a bubble when the detector found one; it is a tighter crop.
       const inner = r.label === 'bubble' && regions.find(t => t.label === 'text_bubble' && coverage(t, r) > 0.8);
-      const rect = inner || r;
       stats.accurateJobs++;
-      const read = await accurate.readText(source, rect).catch(() => null);
-      deliver({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h), shape: r.label === 'bubble' ? 'ellipse' : 'rect', dark: isDark(source, r) }, read);
+      const read = await accurate.readText(source, inner || r).catch(() => null);
+      if (read && japaneseCount(read.text)) {
+        extras.push({ id: 1000 + extras.length, read,
+          box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h), shape: r.label === 'bubble' ? 'ellipse' : 'rect', dark: isDark(source, r) } });
+      }
     }
   }
-  await queue.drain();
-  return results;
+  if (!alive()) return [...results.values()];
+
+  // 2. Translate. Sentences that run across nearby bubbles are joined first, then split back.
+  const groups = [...groupSentences(entries), ...extras.map(e => [e])];
+  const cached = text => translations.get(primary.kind + ':' + text);
+  if (fast) { // instant per-bubble pass while the local server works on whole sentences
+    const quick = translationQueue(fast, (item, en) => { if (!results.has(item.entry.id)) publish(item.entry, en, false); });
+    for (const g of groups) if (!cached(g.map(e => e.read.text).join(''))) for (const e of g) quick.push({ text: e.read.text, entry: e });
+    quick.drain().catch(() => {});
+  }
+  const failed = [];
+  const main = translationQueue(primary, (item, english) => {
+    if (!english) { failed.push(...item.group); return; }
+    translations.set(primary.kind + ':' + item.text, english);
+    const parts = splitTranslation(english, item.group.map(e => e.read.text.length));
+    item.group.forEach((e, k) => publish(e, parts[k], !!fast));
+  }, { batch: 4 });
+  for (const g of groups) {
+    const text = g.map(e => e.read.text).join('');
+    const known = cached(text);
+    if (known) splitTranslation(known, g.map(e => e.read.text.length)).forEach((part, k) => publish(g[k], part, !!fast));
+    else main.push({ text, group: g });
+  }
+  await main.drain();
+  // Where the server rejected its own output, fall back to the built-in translator bubble by bubble.
+  const missing = failed.filter(e => !results.has(e.id));
+  if (missing.length && alive()) {
+    const backup = fast || (primary.kind === 'server' ? await getTranslator(status).catch(() => null) : null);
+    if (backup) {
+      const q = translationQueue(backup, (item, en) => publish(item.entry, en, false));
+      for (const e of missing) q.push({ text: e.read.text, entry: e });
+      await q.drain().catch(() => {});
+    }
+  }
+  return [...results.values()];
 }
 
 // Average brightness of a region decides white-on-black overlays.

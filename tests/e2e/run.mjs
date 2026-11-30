@@ -393,6 +393,26 @@ async function pipelineSuite(x, port) {
   await helper2.close();
 }
 
+// Local translation server (server/translator) with CAT-Translate-0.8B: needs the server running on :8687.
+async function translatorSuite(x, port) {
+  const up = await fetch('http://127.0.0.1:8687/health').then(r => r.json()).catch(() => null);
+  if (!up?.ready) { console.log('  (translation server not running on :8687 — skipped)'); return; }
+  await x.set({ provider: 'browser', debugEchoTranslator: false, translatorServer: true, translatorServerUrl: 'http://127.0.0.1:8687', glossary: 'タケル = Takeru\nユイ = Yui' });
+  await x.page.bringToFront();
+  await x.page.goto(`http://127.0.0.1:${port}/fixtures/split-page.html`);
+  await x.inject();
+  await x.message({ action: 'trigger_from_popup' });
+  let state;
+  for (let i = 0; i < 120; i++) { await sleep(250); state = await x.message({ action: 'overlay_state', debug: true }); if (state.items >= 4 && !state.busy) break; }
+  const texts = state.debug.map(d => d.text);
+  if (process.env.MTP_DEBUG) console.log('  last run:', JSON.stringify(state.lastRun));
+  console.log('  server translations:', JSON.stringify(state.debug.map(d => d.text)));
+  const full = await x.message({ action: 'overlay_state', debug: true });
+  check('local server translates every bubble into English', full.items >= 4 && full.debug.every(d => d.text && !/[\u3040-\u30ff\u4e00-\u9fff]/.test(d.text)), `${full.items} overlays`);
+  check('names from the glossary are used', texts.some(t => /Takeru/.test(t)) && texts.some(t => /Yui/.test(t)), JSON.stringify(texts));
+  await x.set({ translatorServer: false, debugEchoTranslator: true, glossary: '' });
+}
+
 // Images on a host the extension may not read: step 1 must report it instead of failing silently.
 async function accessSuite(port) {
   const imgServer = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'image/png' }).end(generated.get('/gen/page-dpr1.png').body));
@@ -455,6 +475,7 @@ try {
       await hostileSuite(x);
       await pipelineSuite(x, 8770);
       if (args.has('--accurate')) await accurateSuite(x, 8770);
+      await translatorSuite(x, 8770);
     } finally { await x.ctx.close(); fs.rmSync(x.ext, { recursive: true, force: true }); }
     await accessSuite(8770);
   }

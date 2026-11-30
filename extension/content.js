@@ -139,7 +139,8 @@
   const relTo = (box, rect) => ({ x: (box.x - rect.left) / rect.width, y: (box.y - rect.top) / rect.height, w: box.w / rect.width, h: box.h / rect.height });
 
   function addItem(anchor, rel, result, key) {
-    if (key && items.some(i => i.key === key)) return;
+    const same = key && items.find(i => i.key === key);
+    if (same) { updateItem(same, result); return; }
     // Near-duplicates on the same anchor: keep the existing overlay, unless it came from a bubble cut off by
     // the screen edge and this result is the complete bubble.
     const overlapping = items.filter(i => i.anchor === anchor && overlapRel(i.rel, rel) > 0.5);
@@ -153,6 +154,14 @@
     resizeObserver.observe(anchor);
     raise();
     updateCompare();
+    schedule();
+  }
+  // A refined translation (whole sentence from the local server) replaces the quick one in place.
+  function updateItem(item, result) {
+    if (!result.text || item.el.textContent === result.text) return;
+    item.el.textContent = result.text;
+    item.el.title = result.source ? `${result.text}\n\n${result.source}` : result.text;
+    item.w = item.h = 0; // refit text on the next frame
     schedule();
   }
   function overlapRel(a, b) {
@@ -207,7 +216,11 @@
     const box = { x: r.x / req.dpr, y: r.y / req.dpr, w: r.w / req.dpr, h: r.h / req.dpr };
     if (!plausible(box)) return;
     const key = `c${req.requestId}:${r.id ?? `${r.x},${r.y}`}`;
-    if (req.drawn.has(key)) return;
+    if (req.drawn.has(key)) {
+      const existing = items.find(i => i.key === key);
+      if (existing) updateItem(existing, r);
+      return;
+    }
     req.drawn.add(key);
     const a = anchorFor(box, req.anchors);
     if (isTop && a.el.localName === 'iframe' && a.el.src) {
@@ -396,7 +409,7 @@
         respond?.({ ok: true });
         return;
       case 'overlay_state': respond({ ok: true, items: items.length, showOriginal, busy: busy || pendingManual, lastRun,
-        debug: request.debug ? items.map(i => ({ text: i.el.textContent.slice(0, 18), partial: i.partial, anchorTop: Math.round(i.anchor.getBoundingClientRect().top + scrollY), tag: i.anchor.localName, cls: i.anchor.className?.baseVal ?? i.anchor.className, rel: i.rel, box: i.el.style.cssText })) : undefined }); return;
+        debug: request.debug ? items.map(i => ({ text: i.el.textContent, partial: i.partial, anchorTop: Math.round(i.anchor.getBoundingClientRect().top + scrollY), tag: i.anchor.localName, cls: i.anchor.className?.baseVal ?? i.anchor.className, rel: i.rel, box: i.el.style.cssText })) : undefined }); return;
     }
   });
 

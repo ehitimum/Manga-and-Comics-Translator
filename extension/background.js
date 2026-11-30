@@ -12,6 +12,7 @@ import { translateWithOllama, testOllama } from './providers/ollama.js';
 import { translateWithLocalServer, testLocalServer } from './providers/localServer.js';
 import { translateWithGemini, testGemini } from './providers/gemini.js';
 import { ocrCache, modelUrl, models } from './reader/models.js';
+import { parseGlossary } from './engine/regions.js';
 
 export const DEFAULT_SETTINGS = {
   provider: 'browser',
@@ -23,6 +24,9 @@ export const DEFAULT_SETTINGS = {
   autoMode: false,
   accurateMode: false,
   autoSites: [],
+  translatorServer: false,
+  translatorServerUrl: 'http://127.0.0.1:8687',
+  glossary: '',
 };
 const ENGINE_URL = 'engine/automatic.html';
 
@@ -82,8 +86,12 @@ async function createEngine() {
 }
 
 async function engineSettings() {
-  const { accurateMode = false, debugEchoTranslator = false } = await chrome.storage.local.get(['accurateMode', 'debugEchoTranslator']);
-  return { accurateMode, debugEchoTranslator };
+  const s = await chrome.storage.local.get(['accurateMode', 'debugEchoTranslator', 'translatorServer', 'translatorServerUrl', 'glossary']);
+  return {
+    accurateMode: !!s.accurateMode, debugEchoTranslator: !!s.debugEchoTranslator,
+    translatorServer: !!s.translatorServer, translatorServerUrl: s.translatorServerUrl || DEFAULT_SETTINGS.translatorServerUrl,
+    glossary: parseGlossary(s.glossary),
+  };
 }
 
 // A new offscreen document needs a moment before its module registers a listener: retry until it answers.
@@ -183,8 +191,15 @@ async function testConnection(provider) {
     if (provider === 'ollama') return await testOllama(settings);
     if (provider === 'local') return await testLocalServer(settings);
     if (provider === 'gemini') return await testGemini(settings);
+    if (provider === 'translator') {
+      const url = (settings.translatorServerUrl || '').replace(/\/$/, '');
+      const body = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) })).json();
+      if (body?.name !== 'mtp-translator') throw new Error('Something else is running at that address.');
+      return body.ready ? { ok: true, message: `${body.model} ready` } : { ok: false, error: 'The server is still loading the model.' };
+    }
     throw new Error(`Unknown provider: ${provider}`);
   } catch (err) {
+    if (provider === 'translator') return { ok: false, error: 'Translation server not running. Start it with server/translator/start.ps1 (Windows) or start.sh.' };
     return { ok: false, error: err.message || String(err) };
   }
 }

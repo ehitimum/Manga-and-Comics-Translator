@@ -3,7 +3,7 @@ import { testConnection } from '../lib/storage';
 import type { ConnectionTestResult, ProviderId } from '../lib/types';
 import { Button, StatusBadge } from './ui';
 
-export function ConnectionTester({ provider }: { provider: ProviderId }) {
+export function ConnectionTester({ provider }: { provider: ProviderId | 'translator' }) {
   const [state, setState] = useState<'idle' | 'loading' | 'ok' | 'warn' | 'err'>('idle');
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
 
