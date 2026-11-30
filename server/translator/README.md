@@ -17,10 +17,19 @@ You need [Python 3.10 or newer](https://www.python.org/downloads/). On Windows, 
 
 The first run creates a Python environment and downloads the model, then prints **Ready**. Leave the window open while you read. Press Ctrl+C to stop.
 
-**If your Python has no prebuilt llama.cpp package,** which is common on Windows, the script says so and the server uses **Ollama** instead:
+### If llama.cpp can't run on your PC
 
-1. Install Ollama from [ollama.com](https://ollama.com). It runs in the background and uses your GPU automatically.
-2. Run the start script again. The server downloads the model into Ollama on first run and sends it the model's exact prompt format. You don't need to change any Ollama settings, because the server talks to Ollama directly, not the browser.
+The server checks llama.cpp in a separate process before using it. On Windows this check often fails:
+
+- your Python may have no prebuilt llama.cpp package;
+- the package may crash because it was built for a different processor (`Windows Error 0xc000001d`).
+
+The server then uses **Ollama** instead:
+
+1. Install Ollama from [ollama.com](https://ollama.com), or run `winget install Ollama.Ollama` in a terminal. It uses your GPU automatically.
+2. Run the start script again. The server starts Ollama if it isn't running and downloads the model into it on first run (about 530 MB). It sends the model's exact prompt format, so you don't change any Ollama settings. The server talks to Ollama directly, not the browser.
+
+If neither llama.cpp nor Ollama can start, the window says why. **Test connection** in the extension shows the same message.
 
 ## Turn it on in the extension
 

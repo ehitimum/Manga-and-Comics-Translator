@@ -1,7 +1,7 @@
 # Windows: start the local translation server. First run sets everything up.
 #   Right-click > Run with PowerShell, or:  powershell -ExecutionPolicy Bypass -File start.ps1
-# Needs Python 3.10+ (python.org). Uses llama.cpp if a prebuilt package exists for your Python,
-# otherwise Ollama (install from https://ollama.com) — nothing is compiled.
+# Needs Python 3.10+ (python.org). Uses llama.cpp if a prebuilt package exists for your Python and runs on
+# your processor, otherwise Ollama (install from https://ollama.com) — nothing is compiled.
 Set-Location $PSScriptRoot
 if (Get-Command py -ErrorAction SilentlyContinue) { $pyExe = 'py'; $pyArgs = @('-3') }
 elseif (Get-Command python -ErrorAction SilentlyContinue) { $pyExe = 'python'; $pyArgs = @() }

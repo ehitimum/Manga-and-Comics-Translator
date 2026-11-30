@@ -1,8 +1,16 @@
 import json
+import os
+import signal
+import socket
+import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import translator_server as ts
 
@@ -37,6 +45,13 @@ class Logic(unittest.TestCase):
         t = ts.Translator(lambda *a: n.append(1) or "Hello.")
         t.translate("こんにちは", {}); r = t.translate("こんにちは", {})
         self.assertTrue(r["cached"]); self.assertEqual(len(n), 1)
+
+
+    def test_model_error_fails_only_that_text(self):
+        def generate(*a):
+            raise ConnectionRefusedError("Ollama stopped")
+        with mock.patch("builtins.print"):
+            self.assertEqual(ts.Translator(generate).translate("テスト", {}), {"text": "", "ok": False, "reason": "model error"})
 
 
 class Http(unittest.TestCase):
@@ -76,6 +91,103 @@ class Http(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req)
         self.assertEqual(e.exception.code, 400)
+
+
+class LoadFailure(unittest.TestCase):
+    """When the model can't start, /health and /translate say why instead of 'still loading' forever."""
+
+    def test_error_is_reported(self):
+        state = {"translator": None, "error": "Ollama is not running at http://127.0.0.1:11434."}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ts.make_handler(state))
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(url + "/health") as r:
+                body = json.load(r)
+            self.assertFalse(body["ready"]); self.assertEqual(body["error"], state["error"])
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(url + "/translate", b'{"items": []}'))
+            self.assertEqual(e.exception.code, 503)
+            self.assertEqual(json.load(e.exception)["error"], state["error"])
+        finally:
+            server.shutdown(); server.server_close()
+
+
+def fake_llamacpp(directory: str, body: str):
+    package = Path(directory, "llama_cpp"); package.mkdir()
+    (package / "__init__.py").write_text(body)
+
+
+class Backends(unittest.TestCase):
+    """llama.cpp is checked in a child process; when it can't run, Ollama is used."""
+
+    def probe_with(self, body, model=None):
+        with tempfile.TemporaryDirectory() as d:
+            fake_llamacpp(d, body)
+            with mock.patch.dict(os.environ, {"PYTHONPATH": d}):
+                return ts.llamacpp_problem(model, 1, timeout=60)
+
+    @unittest.skipUnless(hasattr(signal, "SIGILL") and os.name != "nt", "POSIX signals")
+    def test_probe_survives_illegal_instruction(self):
+        crash = "import os, signal\ndef llama_backend_init(): os.kill(os.getpid(), signal.SIGILL)\n"
+        self.assertIn("CPU features", self.probe_with(crash))
+
+    def test_probe_reports_windows_crash(self):
+        body = 'def llama_backend_init(): raise OSError("[WinError -1073741795] Windows Error 0xc000001d")\n'
+        self.assertIn("CPU features", self.probe_with(body))
+
+    def test_probe_passes_working_llamacpp(self):
+        body = ("def llama_backend_init(): pass\n"
+                "class Llama:\n"
+                "    def __init__(self, **k): pass\n"
+                "    def create_chat_completion(self, **k): return {'choices': [{'message': {'content': 'Hello.'}}]}\n")
+        self.assertIsNone(self.probe_with(body))
+        self.assertIsNone(self.probe_with(body, model=Path("model.gguf")))
+
+    def args(self, backend="auto"):
+        return SimpleNamespace(backend=backend, threads=1, models="unused", ollama_url=ts.OLLAMA_DEFAULT)
+
+    def test_auto_falls_back_to_ollama(self):
+        with mock.patch.object(ts, "llamacpp_installed", return_value=True), \
+             mock.patch.object(ts, "llamacpp_problem", return_value="CPU features") as checked, \
+             mock.patch.object(ts, "model_path") as download, \
+             mock.patch.object(ts, "ollama_backend", return_value="generate") as ollama, \
+             mock.patch("builtins.print"):
+            self.assertEqual(ts.choose_backend(self.args()), ("Ollama", "generate"))
+        checked.assert_called_once_with(None, 1, timeout=60)
+        download.assert_not_called()  # a llama.cpp that can't start doesn't cost a 528 MB download
+        ollama.assert_called_once_with(ts.OLLAMA_DEFAULT)
+
+    def test_auto_falls_back_when_loading_raises(self):
+        with mock.patch.object(ts, "llamacpp_installed", return_value=True), \
+             mock.patch.object(ts, "llamacpp_problem", return_value=None), \
+             mock.patch.object(ts, "model_path", return_value=Path("m.gguf")), \
+             mock.patch.object(ts, "load_model", side_effect=OSError("Windows Error 0xc000001d")), \
+             mock.patch.object(ts, "ollama_backend", return_value="generate"), \
+             mock.patch("builtins.print"):
+            self.assertEqual(ts.choose_backend(self.args()), ("Ollama", "generate"))
+
+    def test_neither_backend_explains_both(self):
+        with mock.patch.object(ts, "llamacpp_installed", return_value=True), \
+             mock.patch.object(ts, "llamacpp_problem", return_value="CPU features"), \
+             mock.patch.object(ts, "ollama_backend", side_effect=ts.BackendError("Ollama is not running.")), \
+             mock.patch("builtins.print"):
+            with self.assertRaises(ts.BackendError) as e:
+                ts.choose_backend(self.args())
+        self.assertIn("llama.cpp can't run on this PC (CPU features)", str(e.exception))
+        self.assertIn("Ollama is not running.", str(e.exception))
+
+    def test_explicit_llamacpp_does_not_switch(self):
+        with mock.patch.object(ts, "llamacpp_installed", return_value=False):
+            with self.assertRaises(ts.BackendError):
+                ts.choose_backend(self.args("llamacpp"))
+
+    def test_ollama_not_running(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+        with self.assertRaises(ts.BackendError) as e:
+            ts.ollama_backend(f"http://127.0.0.1:{port}", launch=False)
+        self.assertIn("https://ollama.com", str(e.exception))
 
 
 class FakeOllama(unittest.TestCase):

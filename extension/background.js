@@ -191,17 +191,25 @@ async function testConnection(provider) {
     if (provider === 'ollama') return await testOllama(settings);
     if (provider === 'local') return await testLocalServer(settings);
     if (provider === 'gemini') return await testGemini(settings);
-    if (provider === 'translator') {
-      const url = (settings.translatorServerUrl || '').replace(/\/$/, '');
-      const body = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) })).json();
-      if (body?.name !== 'mtp-translator') throw new Error('Something else is running at that address.');
-      return body.ready ? { ok: true, message: `${body.model} ready` } : { ok: false, error: 'The server is still loading the model.' };
-    }
+    if (provider === 'translator') return await testTranslatorServer(settings);
     throw new Error(`Unknown provider: ${provider}`);
   } catch (err) {
-    if (provider === 'translator') return { ok: false, error: 'Translation server not running. Start it with server/translator/start.ps1 (Windows) or start.sh.' };
     return { ok: false, error: err.message || String(err) };
   }
+}
+
+async function testTranslatorServer(settings) {
+  const url = (settings.translatorServerUrl || '').replace(/\/$/, '');
+  let body;
+  try {
+    body = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) })).json();
+  } catch {
+    return { ok: false, error: 'Translation server not running. Start it with server/translator/start.ps1 (Windows) or start.sh.' };
+  }
+  if (body?.name !== 'mtp-translator') return { ok: false, error: 'Something else is running at that address.' };
+  if (body.ready) return { ok: true, message: `${body.model} ready${body.backend ? ` (${body.backend})` : ''}` };
+  // The server stays up when the model can't start, so it can say why here.
+  return { ok: false, error: body.error ? `The translation server could not start the model: ${body.error}` : 'The server is still loading the model.' };
 }
 
 // ------------------------------------------------------------ snapshot view

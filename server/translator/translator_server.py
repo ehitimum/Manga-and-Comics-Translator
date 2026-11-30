@@ -10,12 +10,15 @@ translation-only model with llama.cpp on your own PC, so nothing leaves the mach
 First start downloads the model (528 MB) from a pinned Hugging Face revision and checks its SHA-256.
 
 Backends (chosen automatically):
-    llama.cpp  — if the llama-cpp-python package is installed (fastest to set up on macOS/Linux).
-    Ollama     — otherwise; install Ollama (https://ollama.com). The server pulls the model into Ollama
-                 and sends it the model's exact prompt format, so no Ollama settings are needed.
+    llama.cpp  — if the llama-cpp-python package is installed and runs on this CPU. That is checked in a
+                 separate process first, because a package built for another CPU crashes when it starts.
+    Ollama     — otherwise; install Ollama (https://ollama.com). The server starts Ollama if it is installed
+                 but not running, pulls the model into it, and sends it the model's exact prompt format,
+                 so no Ollama settings are needed.
 
 API
-    GET  /health      -> {"ok": true, "name": "mtp-translator", "model": "...", "ready": bool}
+    GET  /health      -> {"ok": true, "name": "mtp-translator", "model": "...", "ready": bool,
+                          "backend": "llama.cpp" | "Ollama" | null, "error": "why the model could not start" | null}
     POST /translate   {"items": [{"id": "1", "text": "..."}], "glossary": {"タケル": "Takeru"}}
                       -> {"results": [{"id": "1", "text": "...", "ok": true}], "ms": 123}
 """
@@ -23,12 +26,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,6 +52,12 @@ MODEL = {
 }
 PROMPT = "Translate the following Japanese text into English.\n\n{text}"
 OLLAMA_MODEL = "hf.co/mmnga-o/CAT-Translate-0.8b-gguf:Q4_K_M"
+OLLAMA_DEFAULT = "http://127.0.0.1:11434"
+INSTALL_OLLAMA = "Install it from https://ollama.com (on Windows you can also run: winget install Ollama.Ollama)"
+
+
+class BackendError(RuntimeError):
+    """The model could not be started. The message says what to do; /health passes it to the extension."""
 
 
 def raw_prompt(user: str) -> str:
@@ -113,8 +126,12 @@ class Translator:
             return {"text": self.cache[key], "ok": True, "cached": True}
         reason = "empty"
         for penalty in (1.15, 1.35):  # second try pushes harder against loops
-            with self.lock:
-                english = clean(self.generate(PROMPT.format(text=source), max_tokens_for(source), penalty))
+            try:
+                with self.lock:
+                    english = clean(self.generate(PROMPT.format(text=source), max_tokens_for(source), penalty))
+            except Exception as error:  # e.g. Ollama was closed: fail this text, keep serving the rest
+                print(f"Translation failed: {describe(error)}", flush=True)
+                return {"text": "", "ok": False, "reason": "model error"}
             reason = check(source, english)
             if reason is None:
                 self.cache[key] = english
@@ -132,19 +149,33 @@ def model_path(directory: Path) -> Path:
     tmp = path.with_suffix(".part")
     print(f"Downloading {MODEL['name']} ({MODEL['bytes'] // 1_000_000} MB) …", flush=True)
     digest = hashlib.sha256()
-    with urllib.request.urlopen(MODEL["url"], timeout=60) as response, open(tmp, "wb") as out:
-        done = 0
-        while chunk := response.read(1 << 20):
-            out.write(chunk)
-            digest.update(chunk)
-            done += len(chunk)
-            print(f"\r  {done * 100 // MODEL['bytes']:3d}%", end="", flush=True)
+    try:
+        with urllib.request.urlopen(MODEL["url"], timeout=60) as response, open(tmp, "wb") as out:
+            done = 0
+            while chunk := response.read(1 << 20):
+                out.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                print(f"\r  {done * 100 // MODEL['bytes']:3d}%", end="", flush=True)
+    except OSError as error:
+        raise BackendError(f"The model could not be downloaded ({describe(error)}). Check the internet connection "
+                           "and start the server again.") from None
     print()
     if digest.hexdigest() != MODEL["sha256"]:
         tmp.unlink(missing_ok=True)
-        sys.exit("Model download was incomplete or changed (checksum mismatch). Run again.")
+        raise BackendError("The model download was incomplete or changed (checksum mismatch). Start the server again.")
     tmp.replace(path)
     return path
+
+
+def describe(error: BaseException) -> str:
+    """A short reason for a failed request: Ollama's own error text when it sent one."""
+    if isinstance(error, urllib.error.HTTPError):
+        try:
+            return json.loads(error.read()).get("error") or str(error)
+        except (ValueError, OSError, AttributeError):
+            return str(error)
+    return str(getattr(error, "reason", None) or error)
 
 
 def load_model(path: Path, threads: int):
@@ -160,8 +191,76 @@ def load_model(path: Path, threads: int):
     return generate
 
 
-def ollama_backend(base: str, model: str = OLLAMA_MODEL, pull=True):
-    """Use a running Ollama (default http://127.0.0.1:11434). Pulls the model the first time."""
+def llamacpp_installed() -> bool:
+    return importlib.util.find_spec("llama_cpp") is not None  # found without importing it: importing can crash
+
+
+def probe(path: str, threads: int) -> None:
+    """Run by llamacpp_problem in a child process: start llama.cpp and, given a model, translate one word."""
+    if os.name == "nt":  # a crash must just end this process, not open a "Python has stopped working" box
+        import ctypes
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+    import llama_cpp
+    llama_cpp.llama_backend_init()
+    if path:
+        load_model(Path(path), threads)(PROMPT.format(text="こんにちは"), 8, 1.15)
+
+
+# Exit status of a program that used an instruction this CPU lacks: Windows STATUS_ILLEGAL_INSTRUCTION, POSIX SIGILL.
+ILLEGAL_INSTRUCTION = (0xC000001D, -4)
+
+
+def llamacpp_problem(path: Path | None, threads: int, timeout: int = 300) -> str | None:
+    """Try llama.cpp in a child process, so that a package built for another CPU crashes the child and not
+    this server. Without a model it only starts llama.cpp (no download needed). None means it works."""
+    command = [sys.executable, str(Path(__file__).resolve()), "--probe", str(path or ""), "--threads", str(threads)]
+    try:
+        done = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"no answer within {timeout} s"
+    except OSError as error:
+        return str(error)
+    if done.returncode == 0:
+        return None
+    output = f"{done.stderr}\n{done.stdout}"
+    if done.returncode in ILLEGAL_INSTRUCTION or "0xc000001d" in output.lower():
+        return "the installed llama.cpp package needs CPU features this processor doesn't have"
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1][:300] if lines else f"exit code {done.returncode}"
+
+
+def find_ollama() -> str | None:
+    """The Ollama program, if installed. An old terminal may not have it on PATH yet, so also look where
+    the Windows installer puts it."""
+    if found := shutil.which("ollama"):
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    exe = Path(local, "Programs", "Ollama", "ollama.exe") if local else None
+    return str(exe) if exe and exe.is_file() else None
+
+
+def launch_ollama(ready, wait: float = 30.0):
+    """Start an installed Ollama that isn't running. Returns ready()'s answer once it responds, else None."""
+    exe = find_ollama()
+    if not exe:
+        return None
+    print("Starting Ollama …", flush=True)
+    try:
+        subprocess.Popen([exe, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(0.5)
+        try:
+            return ready()
+        except OSError:
+            pass
+    return None
+
+
+def ollama_backend(base: str, model: str = OLLAMA_MODEL, pull=True, launch=True):
+    """Use Ollama (default http://127.0.0.1:11434); start it if it is installed but stopped. Pulls the model once."""
     base = base.rstrip("/")
 
     def call(path, body=None, timeout=600):
@@ -170,14 +269,25 @@ def ollama_backend(base: str, model: str = OLLAMA_MODEL, pull=True):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
 
+    def tags():
+        return json.loads(call("/api/tags", timeout=5))
+
     try:
-        tags = json.loads(call("/api/tags", timeout=5))
+        listing = tags()
     except OSError:
-        sys.exit(f"Ollama is not running at {base}. Install it from https://ollama.com (or install llama-cpp-python).")
-    names = {m.get("name") for m in tags.get("models", [])} | {m.get("model") for m in tags.get("models", [])}
+        local = base in (OLLAMA_DEFAULT, "http://localhost:11434")
+        listing = launch_ollama(tags) if launch and local else None
+        if listing is None:
+            raise BackendError(f"Ollama is not running at {base}. {INSTALL_OLLAMA}, "
+                               "then start this server again.") from None
+    names = {m.get("name") for m in listing.get("models", [])} | {m.get("model") for m in listing.get("models", [])}
     if model not in names and pull:
         print(f"Downloading {model} into Ollama (about 530 MB, first run only) …", flush=True)
-        call("/api/pull", {"model": model, "stream": False}, timeout=3600)
+        try:
+            call("/api/pull", {"model": model, "stream": False}, timeout=3600)
+        except OSError as error:
+            raise BackendError(f"Ollama could not download the model ({describe(error)}). Check the internet "
+                               "connection; if Ollama is old, update it from https://ollama.com.") from None
 
     def generate(prompt: str, max_tokens: int, repeat_penalty: float) -> str:
         out = json.loads(call("/api/generate", {
@@ -189,19 +299,36 @@ def ollama_backend(base: str, model: str = OLLAMA_MODEL, pull=True):
     return generate
 
 
-def choose_backend(args):
-    if args.backend in ("auto", "llamacpp"):
-        try:
-            import llama_cpp  # noqa: F401
-            print("Backend: llama.cpp", flush=True)
+def choose_backend(args) -> tuple[str, object]:
+    """('llama.cpp' or 'Ollama', generate). Auto mode uses llama.cpp if it runs on this PC, else Ollama.
+    Raises BackendError with what to do when neither can start."""
+    problem = None
+    if args.backend == "llamacpp" or (args.backend == "auto" and llamacpp_installed()):
+        if not llamacpp_installed():
+            raise BackendError("llama-cpp-python is not installed. Start with --backend auto to use Ollama.")
+        if args.backend == "auto":
+            print("Checking that llama.cpp runs on this PC …", flush=True)
+            problem = llamacpp_problem(None, args.threads, timeout=60)
+        if problem is None:
             path = model_path(Path(args.models))
-            print(f"Loading {MODEL['name']} with {args.threads} threads …", flush=True)
-            return load_model(path, args.threads)
-        except ImportError:
-            if args.backend == "llamacpp":
-                sys.exit("llama-cpp-python is not installed.")
+            if args.backend == "auto":
+                problem = llamacpp_problem(path, args.threads)
+        if problem is None:
+            print(f"Backend: llama.cpp. Loading {MODEL['name']} with {args.threads} threads …", flush=True)
+            try:
+                return "llama.cpp", load_model(path, args.threads)
+            except Exception as error:  # on Windows a crash inside llama.cpp arrives as an OSError
+                if args.backend == "llamacpp":
+                    raise BackendError(f"llama.cpp could not load the model: {error}") from None
+                problem = str(error)
+        if args.backend == "llamacpp":
+            raise BackendError(f"llama.cpp can't run on this PC ({problem}).")
+        print(f"llama.cpp can't run on this PC ({problem}), so Ollama is used instead.", flush=True)
     print(f"Backend: Ollama at {args.ollama_url}", flush=True)
-    return ollama_backend(args.ollama_url)
+    try:
+        return "Ollama", ollama_backend(args.ollama_url)
+    except BackendError as error:
+        raise BackendError(f"llama.cpp can't run on this PC ({problem}). {error}" if problem else str(error)) from None
 
 
 # ---------------------------------------------------------------- HTTP
@@ -239,7 +366,8 @@ def make_handler(state: dict):
         def do_GET(self):
             if self.path.rstrip("/") in ("", "/health"):
                 self._json(200, {"ok": True, "name": NAME, "api": API_VERSION, "model": MODEL["name"],
-                                 "ready": state.get("translator") is not None})
+                                 "ready": state.get("translator") is not None,
+                                 "backend": state.get("backend"), "error": state.get("error")})
             else:
                 self._json(404, {"error": "not found"})
 
@@ -248,7 +376,7 @@ def make_handler(state: dict):
                 return self._json(404, {"error": "not found"})
             translator = state.get("translator")
             if translator is None:
-                return self._json(503, {"error": "model is still loading"})
+                return self._json(503, {"error": state.get("error") or "model is still loading"})
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length > 256_000:
@@ -277,17 +405,27 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=max(1, min(8, (os.cpu_count() or 4) - 1)))
     parser.add_argument("--models", default=str(Path(__file__).resolve().parent / "models"))
     parser.add_argument("--backend", choices=["auto", "llamacpp", "ollama"], default="auto")
-    parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434"))
+    parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST_URL", OLLAMA_DEFAULT))
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--probe", help=argparse.SUPPRESS)  # internal: see llamacpp_problem
     args = parser.parse_args(argv)
+    if args.probe is not None:
+        return probe(args.probe, args.threads)
 
-    state = {"translator": None, "verbose": args.verbose}
+    state = {"translator": None, "backend": None, "error": None, "verbose": args.verbose}
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))  # localhost only
     print(f"Manga Translator Pro translation server on http://127.0.0.1:{args.port}", flush=True)
 
     def load():
-        state["translator"] = Translator(choose_backend(args))
-        print("Ready. Leave this window open while you read; press Ctrl+C to stop.", flush=True)
+        try:
+            backend, generate = choose_backend(args)
+        except Exception as error:
+            state["error"] = str(error) if isinstance(error, BackendError) else f"{type(error).__name__}: {error}"
+            print(f"\nThe translation model could not start. {state['error']}\n"
+                  "The extension shows this message too. Press Ctrl+C to stop.", flush=True)
+            return
+        state.update(translator=Translator(generate), backend=backend)
+        print(f"Ready ({backend}). Leave this window open while you read; press Ctrl+C to stop.", flush=True)
 
     threading.Thread(target=load, daemon=True).start()
     try:
