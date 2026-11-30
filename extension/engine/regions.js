@@ -124,6 +124,13 @@ export function groupSentences(entries, { max = 3, reach = 2.5 } = {}) {
   return groups;
 }
 
+// The lines around texts lo..hi of a page (in reading order), sent to the translation server as context so it
+// can tell who is speaking and what an elliptical line means: up to `n` lines before and `n` after.
+export function contextAround(lines, lo, hi = lo, n = 3) {
+  const before = lines.slice(Math.max(0, lo - n), lo), after = lines.slice(hi + 1, hi + 1 + n);
+  return before.length || after.length ? { before, after } : null;
+}
+
 // A sentence over several bubbles is translated as lines, one per bubble. Returns one English line per
 // bubble ('' where that bubble failed), or null when the lines don't match up; the caller then translates
 // those bubbles one by one. Never guesses where to cut, so text can't drift into the wrong bubble.
