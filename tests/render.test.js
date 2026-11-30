@@ -12,6 +12,15 @@ test('renderer font search matches the engine helper', async () => {
   for (const limit of [9, 13, 20, 28, 40]) assert.equal(R.fitFontSize(s => s <= limit), fitFontSize(s => s <= limit));
 });
 
+test('only very tall, thin boxes get vertical English', () => {
+  assert.equal(R.isVerticalBox({ w: 43, h: 460 }), true);   // side note down the page edge
+  assert.equal(R.isVerticalBox({ w: 66, h: 180 }), false);  // ordinary narrow vertical bubble
+  assert.equal(R.isVerticalBox({ w: 100, h: 210 }), false);
+  const doc = { createElement: () => ({}) };
+  assert.match(R.createOverlay({ w: 43, h: 460, text: 'x', automatic: true }, doc).className, /mtp-vertical/);
+  assert.doesNotMatch(R.createOverlay({ w: 120, h: 200, text: 'x', automatic: true }, doc).className, /mtp-vertical/);
+});
+
 test('fitText picks the largest size that fits a fake element', () => {
   const el = {
     clientHeight: 60, clientWidth: 100, style: {}, classList: { toggle() {} },

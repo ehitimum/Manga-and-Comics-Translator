@@ -29,6 +29,17 @@ export async function readPage(source, {
   const ordered = readingOrder(prepared);
   lap('crop');
 
+  // Accurate mode: the learned detector says where there is text. manga-ocr always answers with a fluent line,
+  // even for a face or a shirt, so it only reads where the detector found text.
+  let regions = [];
+  if (accurate && alive()) {
+    status('Looking for text…');
+    regions = await accurate.detectRegions(source).catch(() => []);
+    lap('accurate');
+  }
+  const textBoxes = regions.filter(r => r.label === 'text_bubble' || r.label === 'text_free');
+  const hasText = box => textBoxes.some(t => coverage(t, box) > 0.5);
+
   // Read every bubble (warm pool, crop cache), keeping reading order.
   if (ordered.length) status(`Reading ${ordered.length} bubble${ordered.length === 1 ? '' : 's'}…`);
   const reads = await Promise.all(ordered.map(async crop => {
@@ -39,7 +50,7 @@ export async function readPage(source, {
     bump('ocrJobs');
     const data = await pool.recognize(crop.canvas, crop.vertical);
     read = bubbleText(extractRegions(data, 55, { vertical: crop.vertical }), crop.vertical);
-    if (accurate && (!read || read.confidence < 60)) {
+    if (accurate && (!read || read.confidence < 60) && hasText(crop.bubble)) {
       // manga-ocr reads stylised manga lettering far better; prefer it when Tesseract is unsure.
       bump('accurateJobs');
       const second = await accurate.readText(crop.canvas).catch(() => null);
@@ -49,21 +60,22 @@ export async function readPage(source, {
     return read;
   }));
   lap('ocr');
+  // In Accurate mode a "bubble" the detector sees no text in is a face, a shirt or a blank patch: Tesseract's
+  // reading of it is debris.
   const entries = ordered.map((crop, i) => ({ id: i, box: { ...crop.bubble }, read: reads[i] }))
-    .filter(e => e.read && japaneseCount(e.read.text));
+    .filter(e => e.read && japaneseCount(e.read.text) && (!accurate || hasText(e.box)));
 
   // Accurate mode: the learned detector finds what the heuristic missed — grey or textured bubbles,
   // narration and text drawn on the art — and manga-ocr reads each one.
   const extras = [];
   if (accurate && alive()) {
-    status('Looking for text outside bubbles…');
-    const regions = await accurate.detectRegions(source).catch(() => []);
     const known = [...candidates, ...exclude];
     for (const r of regions) {
       if (r.label === 'text_bubble' || !alive()) continue;
       if (known.some(k => coverage(r, k) > 0.3 || coverage(k, r) > 0.5)) continue;
-      // Read the text box inside a bubble when the detector found one; it is a tighter crop.
+      // A bubble is read through the text box inside it; an empty bubble shape (or a face, a shirt) is skipped.
       const inner = r.label === 'bubble' && regions.find(q => q.label === 'text_bubble' && coverage(q, r) > 0.8);
+      if (r.label === 'bubble' && !inner) continue;
       bump('accurateJobs');
       const read = await accurate.readText(source, inner || r).catch(() => null);
       if (read && japaneseCount(read.text)) {
