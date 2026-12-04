@@ -407,7 +407,10 @@ async function slowServerSuite(x, port) {
       const { items } = JSON.parse(body);
       seen.push(...items.map(i => i.text));
       contexts.push(...items.map(i => ({ text: i.text, context: i.context || null })));
-      setTimeout(() => json(res, { results: items.map(i => ({ id: i.id, ok: true, text: i.text.split('\n').map(l => `SLOW ${l}`).join('\n') })) }), 2000);
+      // Like a small model at its worst: given context, the last bubble is answered with the sentence before it.
+      const answer = i => (i.context && i.text.startsWith('タケル') ? `SLOW ${i.context.before.join(' ')}`
+        : i.text.split('\n').map(l => `SLOW ${l}`).join('\n'));
+      setTimeout(() => json(res, { results: items.map(i => ({ id: i.id, ok: true, text: answer(i) })) }), 2000);
     });
   });
   await new Promise(r => srv.listen(8775, '127.0.0.1', r));
@@ -432,6 +435,18 @@ async function slowServerSuite(x, port) {
     check('each sentence reaches the server with the bubbles around it as context',
       after?.context?.before?.length === 3 && after.context.before[0].startsWith('お兄ちゃん') && first?.context?.after?.[0]?.startsWith('タケル'),
       JSON.stringify(contexts));
+    // That answer repeats the bubbles before it: it is never shown, and the bubble goes again without context.
+    for (let i = 0; i < 50; i++) { await sleep(200); state = await x.message({ action: 'overlay_state', debug: true }); if (state.debug.some(d => d.text.startsWith('SLOW タケル'))) break; }
+    const texts = state.debug.map(d => d.text), takeru = contexts.filter(c => c.text.startsWith('タケル'));
+    check('a translation that repeats its neighbour is sent again without context',
+      takeru.length === 2 && !!takeru[0].context && !takeru[1].context && texts.some(t => t.startsWith('SLOW タケル')) &&
+      texts.filter(t => t.includes('お兄ちゃん')).length === 1, JSON.stringify({ texts, takeru }));
+    // Either of the two may have bled, so the sentence before it goes again without context too. Let that answer
+    // arrive before this server closes: a request left hanging would hold up the shared server queue.
+    let again = false;
+    for (let i = 0; i < 50 && !again; i++) { await sleep(200); again = contexts.some(c => c.text.split('\n').length === 3 && !c.context); }
+    check('the bubbles it repeated go again without context too', again, JSON.stringify(contexts.map(c => [c.text.slice(0, 8), !!c.context])));
+    await sleep(2500);
   } finally {
     srv.close();
     await x.set({ translatorServer: false, translatorServerUrl: 'http://127.0.0.1:8687' });

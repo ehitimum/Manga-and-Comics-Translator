@@ -131,6 +131,22 @@ export function contextAround(lines, lo, hi = lo, n = 3) {
   return before.length || after.length ? { before, after } : null;
 }
 
+// Did a translation sent with context take in its neighbour? A small model sometimes translates a context line
+// instead of its own text, so two bubbles end up saying the same thing. True when the two English texts share
+// at least two content words and most of both (Dice overlap ≥ `threshold`). An echo ("Sensei…" in two
+// bubbles), or a term two different sentences both use ("the designated combat area"), doesn't count.
+const STOP = new Set(('the and you are for that this with have has was were but not what your will can just all its ' +
+  "it's i'm you're don't they them their there then than from into out about been being would could should " +
+  'very much here now our his her she him who how why when').split(' '));
+const contentWords = text => new Set((String(text || '').toLowerCase().match(/[\p{L}']+/gu) || [])
+  .map(w => w.replace(/^'+|'+$/g, '')).filter(w => [...w].length >= 3 && !STOP.has(w)));
+export function bled(english, other, threshold = 0.5) {
+  const a = contentWords(english), b = contentWords(other);
+  if (a.size < 2 || b.size < 2) return false;
+  const shared = [...a].filter(w => b.has(w)).length;
+  return shared >= 2 && 2 * shared / (a.size + b.size) >= threshold;
+}
+
 // A sentence over several bubbles is translated as lines, one per bubble. Returns one English line per
 // bubble ('' where that bubble failed), or null when the lines don't match up; the caller then translates
 // those bubbles one by one. Never guesses where to cut, so text can't drift into the wrong bubble.

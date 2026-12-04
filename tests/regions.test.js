@@ -111,3 +111,23 @@ test('glossary lines become a name map', () => {
   assert.deepEqual(parseGlossary('タケル = Takeru\r\n# comment\nユイ=Yui\nbroken line\n = nothing\nお兄ちゃん = big bro'), { タケル: 'Takeru', ユイ: 'Yui', お兄ちゃん: 'big bro' });
   assert.deepEqual(parseGlossary(undefined), {});
 });
+
+import { bled } from '../extension/engine/regions.js';
+
+test('a translation that took in its neighbour is caught', () => {
+  // 参加者は戦闘不能になるか, sent with the next bubble as context, came back as the next bubble's sentence.
+  const next = 'If participants leave the designated combat area for a certain period, they will be disqualified.';
+  assert.equal(bled('If you leave the designated combat area for a certain period of time, you will be disqualified!', next), true);
+  assert.equal(bled('Will participants become incapacitated?', next), false);
+  // The bubble after it really does talk about the same area: a shared term is not a bleed.
+  assert.equal(bled('By the way, the designated combat area will gradually shrink.',
+    'If you leave the designated combat area for a certain period of time, you will be disqualified!'), false);
+  assert.equal(bled('The battle to determine the victor is about to begin, much earlier than originally planned.',
+    'The historic battle to determine the victor.'), true);
+  // An echo ("Sensei…" twice) or a shared word or two is not a bleed.
+  assert.equal(bled('Sensei…', 'Sensei…'), false);
+  assert.equal(bled('Thank you very much.', 'Thank you.'), false);
+  assert.equal(bled('SLOW お兄ちゃんのせいで', 'SLOW タケル'), false);
+  assert.equal(bled('', 'anything at all here'), false);
+  assert.equal(bled('The battle to determine the victor is about to begin.', 'The historic battle to determine the victor.'), true);
+});
