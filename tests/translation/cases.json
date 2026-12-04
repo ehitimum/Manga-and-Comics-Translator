@@ -1,0 +1,87 @@
+[
+ {
+  "id": "bj01-p013",
+  "licence": "Give My Regards to Black Jack, Shuho Sato: free to use (same pages as tests/real-pages)",
+  "page": [
+   "はい!",
+   "永大の名に恥じぬようがんばります!",
+   "今夜は初日という事で特別にもう一人当直がいる",
+   "ではよろしく",
+   "これが研修医の現実だ",
+   "ここのやり方は彼に訊いてくれ"
+  ],
+  "checks": {
+   "2": {
+    "mustInclude": [
+     "night|tonight|shift|duty"
+    ]
+   },
+   "4": {
+    "mustInclude": [
+     "resident|intern"
+    ]
+   },
+   "5": {
+    "mustInclude": [
+     "ask"
+    ],
+    "mustNot": [
+     "resident|intern"
+    ]
+   }
+  }
+ },
+ {
+  "id": "bj01-p052",
+  "licence": "Give My Regards to Black Jack, Shuho Sato: free to use (same pages as tests/real-pages)",
+  "page": [
+   "そもそもオレが金をとる事と",
+   "お前がオペをしなかった事に何の関係がある?",
+   "お前は医者だ……",
+   "新人だろうが半人前だろうが患者にとってお前は医者だ",
+   "オペに失敗したら殺人だと?",
+   "もとはと言えば悪いのは事故を起こした本人だ……"
+  ],
+  "checks": {
+   "0": {
+    "mustInclude": [
+     "money|pay|fee|charg"
+    ],
+    "mustNot": [
+     "surg|operat"
+    ]
+   },
+   "1": {
+    "mustInclude": [
+     "surg|operat"
+    ]
+   },
+   "2": {
+    "mustInclude": [
+     "doctor"
+    ],
+    "mustNot": [
+     "patient"
+    ]
+   },
+   "3": {
+    "mustInclude": [
+     "patient"
+    ]
+   },
+   "4": {
+    "mustInclude": [
+     "murder|kill"
+    ]
+   },
+   "5": {
+    "mustInclude": [
+     "accident"
+    ],
+    "mustNot": [
+     "murder"
+    ]
+   }
+  }
+ }
+]

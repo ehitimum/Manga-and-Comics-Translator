@@ -15,7 +15,8 @@
     "test": "node --test tests/*.test.js",
     "test:e2e": "node tests/e2e/run.mjs",
     "bench": "node tests/e2e/run.mjs --bench",
-    "bench:real": "node tests/real-pages/run.mjs"
+    "bench:real": "node tests/real-pages/run.mjs",
+    "bench:translate": "node tests/translation/run.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "3.8.1",

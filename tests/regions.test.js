@@ -69,7 +69,16 @@ test('overlapping regions keep the most confident', () => {
   assert.deepEqual(kept.map(k => k.confidence), [90]);
 });
 
-import { continues, groupSentences, splitLines, parseGlossary } from '../extension/engine/regions.js';
+import { continues, groupSentences, splitLines, parseGlossary, contextAround } from '../extension/engine/regions.js';
+
+test('context is the lines before and after a sentence, up to three each', () => {
+  const page = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  assert.deepEqual(contextAround(page, 4), { before: ['b', 'c', 'd'], after: ['f', 'g', 'h'] });
+  assert.deepEqual(contextAround(page, 3, 4), { before: ['a', 'b', 'c'], after: ['f', 'g', 'h'] }); // a two-bubble sentence
+  assert.deepEqual(contextAround(page, 0), { before: [], after: ['b', 'c', 'd'] });
+  assert.deepEqual(contextAround(page, 7, 7, 2), { before: ['f', 'g'], after: [] });
+  assert.equal(contextAround(['only'], 0), null);
+});
 
 test('sentence continuation across bubbles', () => {
   assert.equal(continues('お兄ちゃんのせいで'), true);
@@ -101,4 +110,24 @@ test('a sentence comes back one line per bubble, or not at all', () => {
 test('glossary lines become a name map', () => {
   assert.deepEqual(parseGlossary('タケル = Takeru\r\n# comment\nユイ=Yui\nbroken line\n = nothing\nお兄ちゃん = big bro'), { タケル: 'Takeru', ユイ: 'Yui', お兄ちゃん: 'big bro' });
   assert.deepEqual(parseGlossary(undefined), {});
+});
+
+import { bled } from '../extension/engine/regions.js';
+
+test('a translation that took in its neighbour is caught', () => {
+  // 参加者は戦闘不能になるか, sent with the next bubble as context, came back as the next bubble's sentence.
+  const next = 'If participants leave the designated combat area for a certain period, they will be disqualified.';
+  assert.equal(bled('If you leave the designated combat area for a certain period of time, you will be disqualified!', next), true);
+  assert.equal(bled('Will participants become incapacitated?', next), false);
+  // The bubble after it really does talk about the same area: a shared term is not a bleed.
+  assert.equal(bled('By the way, the designated combat area will gradually shrink.',
+    'If you leave the designated combat area for a certain period of time, you will be disqualified!'), false);
+  assert.equal(bled('The battle to determine the victor is about to begin, much earlier than originally planned.',
+    'The historic battle to determine the victor.'), true);
+  // An echo ("Sensei…" twice) or a shared word or two is not a bleed.
+  assert.equal(bled('Sensei…', 'Sensei…'), false);
+  assert.equal(bled('Thank you very much.', 'Thank you.'), false);
+  assert.equal(bled('SLOW お兄ちゃんのせいで', 'SLOW タケル'), false);
+  assert.equal(bled('', 'anything at all here'), false);
+  assert.equal(bled('The battle to determine the victor is about to begin.', 'The historic battle to determine the victor.'), true);
 });

@@ -1,11 +1,11 @@
 import { OcrPool } from './ocr.js';
 import { readPage } from './read.js';
-import { groupSentences, splitLines } from './regions.js';
-import { LRU } from './geometry.js';
+import { bled, contextAround, groupSentences, splitLines } from './regions.js';
+import { LRU, readingOrder } from './geometry.js';
 import { chooseTranslators, getTranslator, translationQueue } from '../providers/pageTranslation.js';
 import * as accurate from './accurate.js';
 
-export const ENGINE_VERSION = 'e6';
+export const ENGINE_VERSION = 'e7';
 const pool = new OcrPool();
 const crops = new LRU(500);            // crop hash -> { text, confidence } (OCR result)
 const translations = new LRU(1000);    // Japanese text -> English
@@ -127,6 +127,15 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
   // with a line per bubble, so the model sees the whole sentence and each line comes back to its own bubble.
   const groups = [...(primary.kind === 'server' ? groupSentences(entries) : entries.map(e => [e])), ...extras.map(e => [e])];
   const joined = g => g.map(e => e.read.text).join('\n');
+  // Every text of the image in reading order (bubbles, and in Accurate mode the text outside them): the server
+  // gets the lines before and after each sentence as context.
+  const flow = readingOrder([...entries, ...extras].map(e => ({ ...e.box, entry: e }))).map(b => b.entry);
+  const position = new Map(flow.map((e, i) => [e.id, i]));
+  const flowText = flow.map(e => e.read.text);
+  const contextFor = group => {
+    const at = group.map(e => position.get(e.id));
+    return contextAround(flowText, Math.min(...at), Math.max(...at));
+  };
   const memo = (primary.cacheKey || primary.kind) + ':';
   const cached = text => translations.get(memo + text);
   let quickDone = Promise.resolve();
@@ -155,18 +164,39 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
   const todo = [];
   for (const g of groups) {
     const text = joined(g), known = cached(text);
-    if (!(known && place(g, known))) todo.push({ text, group: g });
+    if (!(known && place(g, known))) todo.push({ text, group: g, context: contextFor(g) });
   }
 
   if (primary.kind === 'server') {
     // The local model can be slow on a CPU. The page doesn't wait for it: Chrome's quick translations are
     // the answer now, and the server's replace them one sentence at a time from the shared queue below.
     await quickDone;
+    const groupOf = new Map(groups.flatMap(g => g.map(e => [e.id, g])));
+    const fromServer = new Set(), plainDone = new Set(); // entry ids
+    const plain = group => ({ text: joined(group), group, context: null, plain: true });
+    // A context answer that repeats a nearby bubble's translation took in its neighbour: it is not shown, and the
+    // sentence goes again without context. So does the neighbour, if its own answer came from the server with
+    // context (either of the two may have been the one that bled). A plain answer is final.
+    const bleedRetries = (item, english) => {
+      if (item.plain || !item.context) return null;
+      const at = item.group.map(e => position.get(e.id)), lo = Math.min(...at), hi = Math.max(...at);
+      const near = flow.slice(Math.max(0, lo - 3), hi + 4).filter(e => !item.group.includes(e) && results.has(e.id));
+      const hit = near.find(e => bled(english, results.get(e.id).text));
+      if (!hit) return null;
+      const retry = [item.group];
+      const other = groupOf.get(hit.id);
+      if (other && fromServer.has(hit.id) && !other.some(e => plainDone.has(e.id))) retry.push(other);
+      retry.flat().forEach(e => plainDone.add(e.id));
+      return retry.map(plain);
+    };
     const finished = refine({ rank, alive, pending: todo, run: async item => {
-      const [english] = await primary.translateBatch([item.text]);
+      if (!item.plain && item.group.some(e => plainDone.has(e.id))) return; // already going again without context
+      const [english] = await primary.translateBatch([item.text], [item.context]);
       if (!english) { failed.push(...item.group); return; }
-      if (place(item.group, english)) translations.set(memo + item.text, english);
-      else return item.group.map(e => ({ text: e.read.text, group: [e] })); // lines merged: one by one, next
+      const retry = bleedRetries(item, english);
+      if (retry) return retry;
+      if (place(item.group, english)) { item.group.forEach(e => fromServer.add(e.id)); translations.set(memo + item.text, english); }
+      else return item.group.map(e => ({ text: e.read.text, group: [e], context: contextFor([e]) })); // lines merged: one by one, next
     } });
     finished.then(backfill).then(() => onComplete([...results.values()])).catch(() => {});
     return [...results.values()];

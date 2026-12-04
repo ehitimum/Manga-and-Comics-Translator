@@ -31,3 +31,5 @@ tests/.cache/
 # real-page benchmark: your pages and run results stay local (pages may be copyrighted)
 tests/real-pages/pages/
 tests/real-pages/results/
+tests/translation/*.local.json
+tests/translation/results/
