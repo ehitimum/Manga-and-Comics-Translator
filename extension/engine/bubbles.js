@@ -1,4 +1,4 @@
-import { dropContainers, erodeTone, glyphScale, hashBytes, orientationFromInk, rubyRuns, runsWithPositions, shapeOf } from './geometry.js';
+import { dropContainers, erodeTone, intersection, shapeCover, smooth, spanAt, glyphScale, hashBytes, orientationFromInk, rubyRuns, runsWithPositions, shapeOf } from './geometry.js';
 
 const lum = (d, i) => (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
 
@@ -30,7 +30,18 @@ export function detectBubbles(image, { maxSide = 1200, limit = 24, allowEdges = 
     // Overlapping tiles see the same bubble whole; keep it once.
     for (const c of detectInTile(image, tile, { maxSide, allowEdges })) if (!found.some(f => iou(f, c) > 0.6)) found.push(c);
   }
-  return dropContainers(found).sort((a, b) => b.w * b.h - a.w * a.h).slice(0, limit * Math.ceil(tiles.length / 2));
+  const kept = dropContainers(found).sort((a, b) => b.w * b.h - a.w * a.h).slice(0, limit * Math.ceil(tiles.length / 2));
+  // A region that wraps part of the way round a bubble (a background, a neighbouring bubble's odd shape) would
+  // take that bubble's text into its own crop: its crop leaves that bubble out. Only a bubble-like (smooth)
+  // shape is left out, never a ragged patch of art that may overlap a bubble's text. Of two overlapping shapes,
+  // the one that lies more inside the other is left out (never the other way round, or the bubble would blank
+  // its own text where the background's rows reach across it).
+  for (const b of kept) {
+    const holes = kept.filter(o => o !== b && intersection(b, o) && smooth(o) &&
+      shapeCover(b, o) > 0.05 && shapeCover(b, o) > shapeCover(o, b));
+    if (holes.length) b.holes = holes;
+  }
+  return kept;
 }
 
 function detectInTile(image, tile, { maxSide, allowEdges }) {
@@ -104,6 +115,14 @@ export function bubbleCrop(source, b, { pad = 16, minInk = 0.004 } = {}) {
     const sx = ox + Math.floor(x0 / s), ex = ox + Math.ceil((x1 + 1) / s);
     const sy = oy + Math.floor((b.top + r) / s), ey = oy + Math.ceil((b.top + r + 1) / s);
     if (ex > sx) ctx.drawImage(source, sx, sy, ex - sx, ey - sy, sx - X + pad, sy - Y + pad, ex - sx, ey - sy);
+  }
+  // Other candidates inside this one's rows are blanked, with their outline (`grow` pixels round them).
+  for (const o of b.holes || []) {
+    const grow = 4, top = Math.floor(o.y), bottom = Math.ceil(o.y + o.h);
+    for (let y = top - grow; y < bottom + grow; y++) {
+      const s = spanAt(o, Math.min(bottom - 1, Math.max(top, y)) + 0.5);
+      if (s) ctx.fillRect(Math.floor(s[0]) - grow - X + pad, y - Y + pad, Math.ceil(s[1] - s[0]) + grow * 2, 1);
+    }
   }
   if (b.dark) {
     ctx.globalCompositeOperation = 'difference';
