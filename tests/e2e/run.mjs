@@ -348,12 +348,18 @@ async function pipelineSuite(x, port) {
   if (process.env.MTP_DEBUG) console.log('  before:', JSON.stringify(dbgBefore.map(d => [d.text, d.partial, d.anchorTop, d.rel && +d.rel.y.toFixed(2)])));
   await x.page.mouse.move(640, 400);
   await x.page.mouse.wheel(0, 300);
-  await sleep(3000);
+  // A run started just before the scroll may still be reading; wait until auto mode has been idle for 1.5 s.
+  await sleep(1000);
+  for (let i = 0, idle = 0; i < 60 && idle < 3; i++) { await sleep(500); idle = (await x.message({ action: 'overlay_state' })).busy ? 0 : idle + 1; }
   const s2 = await x.engine({ action: 'engine_stats' });
   const state = await x.message({ action: 'overlay_state', debug: true });
   const partialAfter = state.debug.filter(d => d.partial && d.anchorTop === 150).length;
   if (process.env.MTP_DEBUG) console.log('  after:', JSON.stringify(state.debug.map(d => [d.text, d.partial, d.anchorTop, d.rel && +d.rel.y.toFixed(2)])), 'scrollY', await x.page.evaluate(() => scrollY));
-  check('bubbles cut by the screen edge are translated, then replaced once fully visible', partialBefore >= 1 && partialAfter === 0, `partial overlays on the first page ${partialBefore} → ${partialAfter}`);
+  const edgeOk = partialBefore >= 1 && partialAfter === 0;
+  check('bubbles cut by the screen edge are translated, then replaced once fully visible', edgeOk, `partial overlays on the first page ${partialBefore} → ${partialAfter}`);
+  // On failure, show every overlay before and after the scroll: [text, partial, anchor top, rel box].
+  const dump = list => JSON.stringify(list.map(d => [d.text.slice(0, 24), d.partial, d.anchorTop, d.rel && [d.rel.x, d.rel.y, d.rel.w, d.rel.h].map(v => +v.toFixed(3))]));
+  if (!edgeOk) console.log(`  overlays before: ${dump(dbgBefore)}\n  overlays after: ${dump(state.debug)}`);
   check('auto mode re-translates only newly visible bubbles after scrolling', s2.ocrJobs - s1.ocrJobs <= 6 && state.items > 7, `new OCR jobs ${s2.ocrJobs - s1.ocrJobs}, cache hits +${s2.cacheHits - s1.cacheHits}, overlays ${state.items}`);
   await x.set({ autoMode: false });
 
@@ -397,7 +403,7 @@ async function pipelineSuite(x, port) {
 // A slow translation server (as on a PC without a graphics card) must never hold the page up: the page
 // finishes with the quick translations, and the server's replace them as they arrive. No model needed.
 async function slowServerSuite(x, port) {
-  const seen = [];
+  const seen = [], contexts = [];
   const json = (res, body) => res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(body));
   const srv = http.createServer((req, res) => {
     if (req.url === '/health') return json(res, { ok: true, name: 'mtp-translator', ready: true, model: 'slow test server' });
@@ -406,7 +412,11 @@ async function slowServerSuite(x, port) {
     req.on('end', () => {
       const { items } = JSON.parse(body);
       seen.push(...items.map(i => i.text));
-      setTimeout(() => json(res, { results: items.map(i => ({ id: i.id, ok: true, text: i.text.split('\n').map(l => `SLOW ${l}`).join('\n') })) }), 2000);
+      contexts.push(...items.map(i => ({ text: i.text, context: i.context || null })));
+      // Like a small model at its worst: given context, the last bubble is answered with the sentence before it.
+      const answer = i => (i.context && i.text.startsWith('タケル') ? `SLOW ${i.context.before.join(' ')}`
+        : i.text.split('\n').map(l => `SLOW ${l}`).join('\n'));
+      setTimeout(() => json(res, { results: items.map(i => ({ id: i.id, ok: true, text: answer(i) })) }), 2000);
     });
   });
   await new Promise(r => srv.listen(8775, '127.0.0.1', r));
@@ -426,6 +436,23 @@ async function slowServerSuite(x, port) {
     check("the server's translations replace the quick ones as they arrive", state.items === 4 && state.debug.every(d => d.text.startsWith('SLOW')),
       JSON.stringify(state.debug.map(d => d.text)));
     check('a sentence over three bubbles reaches the server as three lines', seen.some(t => t.split('\n').length === 3), JSON.stringify(seen));
+    // The page's other bubble goes with the three-line sentence before it as context, and the other way round.
+    const after = contexts.find(c => c.text.startsWith('タケル')), first = contexts.find(c => c.text.split('\n').length === 3);
+    check('each sentence reaches the server with the bubbles around it as context',
+      after?.context?.before?.length === 3 && after.context.before[0].startsWith('お兄ちゃん') && first?.context?.after?.[0]?.startsWith('タケル'),
+      JSON.stringify(contexts));
+    // That answer repeats the bubbles before it: it is never shown, and the bubble goes again without context.
+    for (let i = 0; i < 50; i++) { await sleep(200); state = await x.message({ action: 'overlay_state', debug: true }); if (state.debug.some(d => d.text.startsWith('SLOW タケル'))) break; }
+    const texts = state.debug.map(d => d.text), takeru = contexts.filter(c => c.text.startsWith('タケル'));
+    check('a translation that repeats its neighbour is sent again without context',
+      takeru.length === 2 && !!takeru[0].context && !takeru[1].context && texts.some(t => t.startsWith('SLOW タケル')) &&
+      texts.filter(t => t.includes('お兄ちゃん')).length === 1, JSON.stringify({ texts, takeru }));
+    // Either of the two may have bled, so the sentence before it goes again without context too. Let that answer
+    // arrive before this server closes: a request left hanging would hold up the shared server queue.
+    let again = false;
+    for (let i = 0; i < 50 && !again; i++) { await sleep(200); again = contexts.some(c => c.text.split('\n').length === 3 && !c.context); }
+    check('the bubbles it repeated go again without context too', again, JSON.stringify(contexts.map(c => [c.text.slice(0, 8), !!c.context])));
+    await sleep(2500);
   } finally {
     srv.close();
     await x.set({ translatorServer: false, translatorServerUrl: 'http://127.0.0.1:8687' });
