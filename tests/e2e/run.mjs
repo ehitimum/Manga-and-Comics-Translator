@@ -353,7 +353,12 @@ async function pipelineSuite(x, port) {
   const state = await x.message({ action: 'overlay_state', debug: true });
   const partialAfter = state.debug.filter(d => d.partial && d.anchorTop === 150).length;
   if (process.env.MTP_DEBUG) console.log('  after:', JSON.stringify(state.debug.map(d => [d.text, d.partial, d.anchorTop, d.rel && +d.rel.y.toFixed(2)])), 'scrollY', await x.page.evaluate(() => scrollY));
-  check('bubbles cut by the screen edge are translated, then replaced once fully visible', partialBefore >= 1 && partialAfter === 0, `partial overlays on the first page ${partialBefore} → ${partialAfter}`);
+  const edgeOk = partialBefore >= 1 && partialAfter === 0;
+  check('bubbles cut by the screen edge are translated, then replaced once fully visible', edgeOk, `partial overlays on the first page ${partialBefore} → ${partialAfter}`);
+  // On failure, show every overlay before and after the scroll: [text, partial, anchor top, rel box].
+  const dump = list => JSON.stringify(list.map(d => [d.text.slice(0, 24), d.partial, d.anchorTop, d.rel && [d.rel.x, d.rel.y, d.rel.w, d.rel.h].map(v => +v.toFixed(3))]));
+  if (!edgeOk) console.log('  overlays before:', dump(dbgBefore), '
+  overlays after:', dump(state.debug));
   check('auto mode re-translates only newly visible bubbles after scrolling', s2.ocrJobs - s1.ocrJobs <= 6 && state.items > 7, `new OCR jobs ${s2.ocrJobs - s1.ocrJobs}, cache hits +${s2.cacheHits - s1.cacheHits}, overlays ${state.items}`);
   await x.set({ autoMode: false });
 
