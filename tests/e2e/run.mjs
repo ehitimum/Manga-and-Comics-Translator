@@ -357,8 +357,7 @@ async function pipelineSuite(x, port) {
   check('bubbles cut by the screen edge are translated, then replaced once fully visible', edgeOk, `partial overlays on the first page ${partialBefore} → ${partialAfter}`);
   // On failure, show every overlay before and after the scroll: [text, partial, anchor top, rel box].
   const dump = list => JSON.stringify(list.map(d => [d.text.slice(0, 24), d.partial, d.anchorTop, d.rel && [d.rel.x, d.rel.y, d.rel.w, d.rel.h].map(v => +v.toFixed(3))]));
-  if (!edgeOk) console.log('  overlays before:', dump(dbgBefore), '
-  overlays after:', dump(state.debug));
+  if (!edgeOk) console.log(`  overlays before: ${dump(dbgBefore)}\n  overlays after: ${dump(state.debug)}`);
   check('auto mode re-translates only newly visible bubbles after scrolling', s2.ocrJobs - s1.ocrJobs <= 6 && state.items > 7, `new OCR jobs ${s2.ocrJobs - s1.ocrJobs}, cache hits +${s2.cacheHits - s1.cacheHits}, overlays ${state.items}`);
   await x.set({ autoMode: false });
 
