@@ -348,7 +348,9 @@ async function pipelineSuite(x, port) {
   if (process.env.MTP_DEBUG) console.log('  before:', JSON.stringify(dbgBefore.map(d => [d.text, d.partial, d.anchorTop, d.rel && +d.rel.y.toFixed(2)])));
   await x.page.mouse.move(640, 400);
   await x.page.mouse.wheel(0, 300);
-  await sleep(3000);
+  // A run started just before the scroll may still be reading; wait until auto mode has been idle for 1.5 s.
+  await sleep(1000);
+  for (let i = 0, idle = 0; i < 60 && idle < 3; i++) { await sleep(500); idle = (await x.message({ action: 'overlay_state' })).busy ? 0 : idle + 1; }
   const s2 = await x.engine({ action: 'engine_stats' });
   const state = await x.message({ action: 'overlay_state', debug: true });
   const partialAfter = state.debug.filter(d => d.partial && d.anchorTop === 150).length;
