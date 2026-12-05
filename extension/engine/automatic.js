@@ -4,12 +4,14 @@ import { bled, contextAround, groupSentences, splitLines } from './regions.js';
 import { LRU, readingOrder } from './geometry.js';
 import { chooseTranslators, getTranslator, translationQueue } from '../providers/pageTranslation.js';
 import * as accurate from './accurate.js';
+import { findTerms, learnTerms } from './terms.js';
 
 export const ENGINE_VERSION = 'e7';
 const pool = new OcrPool();
 const crops = new LRU(500);            // crop hash -> { text, confidence } (OCR result)
 const translations = new LRU(1000);    // Japanese text -> English
 const latest = new Map();              // tabId -> latest capture requestId
+const sessionTerms = new Map();        // series -> { japanese: english } learned while the engine runs (storage may lag)
 const stats = { ocrJobs: 0, cacheHits: 0, accurateJobs: 0, images: 0, imageCacheHits: 0 };
 
 const send = message => chrome.runtime.sendMessage(message).catch(() => {});
@@ -27,6 +29,8 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
       })());
     case 'engine_stats': respond({ ...stats, cachedCrops: crops.size, isolated: globalThis.crossOriginIsolated, poolSize: pool.size }); return;
     case 'engine_cancel': latest.set(request.tabId, -1); respond({ ok: true }); return;
+    // The user removed a series' learned names on the options page: they are learned again from scratch.
+    case 'series_terms_forget': sessionTerms.delete(request.series); respond({ ok: true }); return;
     // Which images of a tab are on screen now (nearest first): the translation server works on those first.
     case 'engine_focus': focus.set(request.tabId, { pageId: request.pageId, keys: request.keys || [] }); pumpRefine(); respond({ ok: true }); return;
     case 'accurate_install': return reply(accurate.install(m => send({ action: 'page_translation_status', tabId: request.tabId, message: m })).then(() => ({ ok: true })));
@@ -113,7 +117,8 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
     pool, accurate: useAccurate ? accurate : null, exclude: req.exclude || [], allowEdges, cache: crops, stats, alive, status,
   });
   if (!alive()) return [];
-  const { primary, fast } = await chooseTranslators(settings, status);
+  const glossary = seriesGlossary(settings);
+  const { primary, fast } = await chooseTranslators({ ...settings, glossary }, status);
   const results = new Map(); // id -> latest result for this image
   const publish = (entry, english, refined) => {
     const text = (english || '').trim();
@@ -136,7 +141,8 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
     const at = group.map(e => position.get(e.id));
     return contextAround(flowText, Math.min(...at), Math.max(...at));
   };
-  const memo = (primary.cacheKey || primary.kind) + ':';
+  let server = primary; // gets the names this page teaches, once they are learned
+  let memo = (primary.cacheKey || primary.kind) + ':';
   const cached = text => translations.get(memo + text);
   let quickDone = Promise.resolve();
   if (fast) { // instant per-bubble pass while the local server works on whole sentences
@@ -189,9 +195,24 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
       retry.flat().forEach(e => plainDone.add(e.id));
       return retry.map(plain);
     };
-    const finished = refine({ rank, alive, pending: todo, run: async item => {
+    // Names this page calls with an honorific (シンジー様) are learned for the series before its sentences go.
+    const terms = settings.series ? [...new Set(flowText.flatMap(findTerms))] : [];
+    const finished = refine({ rank, alive, pending: terms.length ? [{ terms }, ...todo] : todo, run: async item => {
+      if (item.terms) {
+        const known = { ...sessionTerms.get(settings.series), ...settings.seriesTerms, ...glossary };
+        const fresh = item.terms.filter(t => !Object.hasOwn(known, t));
+        const learned = fresh.length ? await learnTerms(fresh, flowText, primary.withGlossary({})) : {};
+        if (Object.keys(learned).length) {
+          sessionTerms.set(settings.series, { ...sessionTerms.get(settings.series), ...learned });
+          send({ action: 'series_terms_learned', series: settings.series, terms: learned });
+        }
+        // With what this page and the pages before it just taught.
+        server = primary.withGlossary(seriesGlossary(settings));
+        memo = server.cacheKey + ':';
+        return;
+      }
       if (!item.plain && item.group.some(e => plainDone.has(e.id))) return; // already going again without context
-      const [english] = await primary.translateBatch([item.text], [item.context]);
+      const [english] = await server.translateBatch([item.text], [item.context]);
       if (!english) { failed.push(...item.group); return; }
       const retry = bleedRetries(item, english);
       if (retry) return retry;
@@ -212,6 +233,14 @@ async function runPipeline(source, req, alive, emit, { allowEdges = false, rank 
   const final = [...results.values()];
   onComplete(final);
   return final;
+}
+
+// The names sent with a page: the series' learned names (with those learned since its request left the background,
+// unless the user has since changed or removed them there), then the user's own list, which wins.
+function seriesGlossary(settings) {
+  const recent = { ...sessionTerms.get(settings.series) };
+  for (const term of Object.keys(settings.seriesTerms || {})) delete recent[term];
+  return { ...recent, ...settings.glossary };
 }
 
 // ---- the translation server's queue, shared by every page and tab. One sentence at a time, always from

@@ -13,6 +13,7 @@ import { translateWithLocalServer, testLocalServer } from './providers/localServ
 import { translateWithGemini, testGemini } from './providers/gemini.js';
 import { ocrCache, modelUrl, models } from './reader/models.js';
 import { parseGlossary } from './engine/regions.js';
+import { seriesKey } from './engine/terms.js';
 
 export const DEFAULT_SETTINGS = {
   provider: 'browser',
@@ -56,6 +57,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     case 'page_translation_result':
       if (fromEngine && request.tabId >= 0) chrome.tabs.sendMessage(request.tabId, request, { frameId: 0 }).catch(() => {});
       return;
+    case 'series_terms_learned':
+      if (fromEngine && request.series) return reply(addSeriesTerms(request.series, request.terms));
+      return;
     case 'engine_warm': return reply(warmEngine());
     case 'engine_forward': return reply(forwardToEngine(request.message));
     case 'draw_in_frame':
@@ -88,23 +92,51 @@ async function createEngine() {
   }
 }
 
-async function engineSettings() {
-  const s = await chrome.storage.local.get(['accurateMode', 'debugEchoTranslator', 'translatorServer', 'translatorServerUrl', 'glossary']);
+// pageUrl: the page being translated, whose series' learned names go with the request.
+async function engineSettings(pageUrl = '') {
+  const series = seriesKey(pageUrl);
+  const s = await chrome.storage.local.get(['accurateMode', 'debugEchoTranslator', 'translatorServer', 'translatorServerUrl', 'glossary',
+    ...(series ? [SERIES_PREFIX + series] : [])]);
+  // A learned name the user cleared stays in the list, empty: it is not used, and not learned again.
+  const seriesTerms = (series && s[SERIES_PREFIX + series]) || {};
+  const learned = Object.fromEntries(Object.entries(seriesTerms).filter(([, english]) => english));
   return {
     accurateMode: !!s.accurateMode, debugEchoTranslator: !!s.debugEchoTranslator,
     translatorServer: !!s.translatorServer, translatorServerUrl: s.translatorServerUrl || DEFAULT_SETTINGS.translatorServerUrl,
-    glossary: parseGlossary(s.glossary),
+    glossary: { ...learned, ...parseGlossary(s.glossary) }, series, seriesTerms,
   };
 }
+
+// Names learned per series, in chrome.storage.local under "glossary:<series>" as { japanese: english }. A name
+// already there (learned before, or corrected by the user on the options page) is never replaced.
+const SERIES_PREFIX = 'glossary:';
+let seriesWrites = Promise.resolve();
+function addSeriesTerms(series, terms = {}) {
+  seriesWrites = seriesWrites.then(async () => {
+    const key = SERIES_PREFIX + series;
+    const known = (await chrome.storage.local.get(key))[key] || {};
+    const added = Object.fromEntries(Object.entries(terms).filter(([ja, en]) => typeof en === 'string' && en && !Object.hasOwn(known, ja)));
+    if (Object.keys(added).length) await chrome.storage.local.set({ [key]: { ...known, ...added } });
+    return { ok: true, added: Object.keys(added).length };
+  }).catch(error => ({ error: error.message }));
+  return seriesWrites;
+}
+// The engine remembers what it learned until it restarts: a series removed on the options page is forgotten there too.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  for (const [key, change] of Object.entries(changes)) {
+    if (key.startsWith(SERIES_PREFIX) && change.newValue === undefined) sendToEngine({ action: 'series_terms_forget', series: key.slice(SERIES_PREFIX.length) });
+  }
+});
 
 // A new offscreen document needs a moment before its module registers a listener: retry until it answers.
 // Only if the engine is already running: focus updates and tab closes don't need to start it.
 const sendToEngine = message => chrome.runtime.sendMessage(message).catch(() => {});
 chrome.tabs.onRemoved.addListener(tabId => sendToEngine({ action: 'engine_focus', tabId, pageId: 'closed', keys: [] }));
 
-async function forwardToEngine(message) {
+async function forwardToEngine(message, pageUrl) {
   await ensureEngine();
-  const full = { ...message, settings: await engineSettings() };
+  const full = { ...message, settings: await engineSettings(pageUrl) };
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await chrome.runtime.sendMessage(full);
@@ -142,7 +174,7 @@ async function captureAndTranslate(sender, request) {
       const response = await forwardToEngine({
         action: 'translate_captured_page', image, tabId: tab.id, requestId: request.requestId,
         exclude: request.exclude || [],
-      });
+      }, tab.url);
       if (response?.error) throw new Error(response.error);
       results = response?.results || [];
     } else {
@@ -161,7 +193,7 @@ async function translateSourceImage(sender, request) {
   const response = await forwardToEngine({
     action: 'translate_image', tabId: sender.tab.id, url: request.url, width: request.width,
     height: request.height, imageKey: request.imageKey, priority: request.priority ?? 0, pageId: request.pageId,
-  });
+  }, sender.tab.url);
   return response || { error: 'No response from the engine.' };
 }
 
