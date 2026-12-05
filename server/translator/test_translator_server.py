@@ -98,6 +98,42 @@ class Logic(unittest.TestCase):
         self.assertIn("--model cat", slow); self.assertIn("graphics card", slow)
         self.assertNotIn("--model cat", ts.speed_advice({"seconds_per_bubble": 6.0, "device": "graphics card"}, "cat"))
 
+    def test_context_reaches_the_model_as_hints(self):
+        seen = []
+        def generate(text, max_tokens, penalty, context=None):
+            seen.append((text, context))
+            return "Me too."
+        out = ts.Translator(generate).translate("オレもさ", {"タケル": "Takeru"},
+                                                {"before": ["a", "b", "c", "タケル、24時間ここにいるよ"], "after": ["3時間しか寝てねえ", "", 5]})
+        self.assertEqual(out, {"text": "Me too.", "ok": True})
+        # the nearest three lines on each side, names written in, blanks and non-text dropped
+        self.assertEqual(seen, [("オレもさ", {"before": ["b", "c", "Takeru、24時間ここにいるよ"], "after": ["3時間しか寝てねえ"]})])
+
+    def test_context_prompt_only_for_models_that_have_one(self):
+        context = {"before": ["きのうの朝からここにいるよ"], "after": []}
+        gemma = ts.build_prompt(ts.MODELS["translategemma"], "オレもさ", context)
+        self.assertIn("「きのうの朝からここにいるよ」", gemma)
+        self.assertIn("context only, do not translate", gemma)
+        self.assertTrue(gemma.endswith("オレもさ<end_of_turn>\n<start_of_turn>model\n"))
+        self.assertEqual(ts.build_prompt(ts.MODELS["cat"], "オレもさ", context), ts.build_prompt(ts.MODELS["cat"], "オレもさ"))
+        self.assertEqual(ts.build_prompt(ts.MODELS["translategemma"], "オレもさ"), ts.GEMMA_PROMPT.format(text="オレもさ"))
+
+    def test_an_answer_that_takes_in_the_context_falls_back_to_plain(self):
+        calls = []
+        def generate(text, max_tokens, penalty, context=None):
+            calls.append(context is not None)
+            return "I've been here 24 hours.\nMe too.\nI slept 3 hours." if context else "Me too."
+        t = ts.Translator(generate)
+        self.assertEqual(t.translate("オレもさ", {}, {"before": ["24時間ここにいる"], "after": ["3時間しか寝てねえ"]}), {"text": "Me too.", "ok": True})
+        self.assertEqual(calls, [True, False])
+
+    def test_context_answers_are_cached_per_context(self):
+        n = []
+        t = ts.Translator(lambda text, m, p, context=None: n.append(1) or "OK.")
+        one, two = {"before": ["前"], "after": []}, {"before": ["別"], "after": []}
+        t.translate("はい", {}, one); t.translate("はい", {}, one); t.translate("はい", {}, two)
+        self.assertEqual(len(n), 2)
+
     def test_model_error_fails_only_that_text(self):
         def generate(*a):
             raise ConnectionRefusedError("Ollama stopped")
@@ -133,6 +169,13 @@ class Http(unittest.TestCase):
         self.assertEqual(body["results"][0], {"id": "a", "text": "", "ok": False, "reason": "not English"})
         self.assertFalse(body["results"][1]["ok"])
         self.assertEqual(headers["Access-Control-Allow-Origin"], "chrome-extension://abc")
+
+    def test_context_is_passed_through_and_reported(self):
+        body, _ = self.post({"items": [{"id": "a", "text": "オレもさ", "context": {"before": ["前の行"], "after": "not a list"}}]})
+        self.assertEqual(body["results"][0]["ok"], False)  # the fake model echoes Japanese; the request itself is accepted
+        with urllib.request.urlopen(self.url + "/health") as r:
+            health = json.load(r)
+        self.assertEqual(health["api"], 3); self.assertTrue(health["context"])
 
     def test_other_origins_get_no_cors(self):
         _, headers = self.post({"items": []}, origin="https://evil.example")

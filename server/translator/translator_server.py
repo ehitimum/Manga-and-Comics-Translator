@@ -20,12 +20,17 @@ Backends (chosen automatically):
                  so no Ollama settings are needed.
 
 API
-    GET  /health      -> {"ok": true, "name": "mtp-translator", "model": "...", "ready": bool,
+    GET  /health      -> {"ok": true, "name": "mtp-translator", "api": 3, "model": "...", "context": bool, "ready": bool,
                           "backend": "llama.cpp" | "Ollama" | null, "error": "why the model could not start" | null}
-    POST /translate   {"items": [{"id": "1", "text": "..."}], "glossary": {"タケル": "Takeru"}}
+    POST /translate   {"items": [{"id": "1", "text": "...", "context": {"before": [...], "after": [...]}}],
+                       "glossary": {"タケル": "Takeru"}}
                       -> {"results": [{"id": "1", "text": "...", "ok": true}], "ms": 123}
     A text may hold several lines, one per speech bubble of a sentence. The answer then has exactly as many
     lines, in the same order; a line is empty where that bubble could not be translated.
+    "context" (optional) holds the speech bubbles before and after the text, up to three each. TranslateGemma
+    gets them as hints, so it can tell who is speaking and what a short line means; only the text is
+    translated, and an answer that takes in the context lines is replaced by a translation without them.
+    Models without a context prompt ("context": false in /health) ignore it.
 """
 from __future__ import annotations
 
@@ -46,17 +51,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 NAME = "mtp-translator"
-API_VERSION = 2
+API_VERSION = 3  # 3: items may carry context {"before": [...], "after": [...]}
 
 # The prompts are each model's own chat template for one Japanese → English request, rendered from the
 # template stored in the GGUF file (llama.cpp and Ollama add the BOS token themselves).
-GEMMA_PROMPT = (
+GEMMA_HEAD = (
     "<start_of_turn>user\nYou are a professional Japanese (ja) to English (en) translator. Your goal is to "
     "accurately convey the meaning and nuances of the original Japanese text while adhering to English grammar, "
     "vocabulary, and cultural sensitivities.\nProduce only the English translation, without any additional "
-    "explanations or commentary. Please translate the following Japanese text into English:\n\n\n"
-    "{text}<end_of_turn>\n<start_of_turn>model\n"
+    "explanations or commentary."
 )
+GEMMA_TAIL = "{text}<end_of_turn>\n<start_of_turn>model\n"
+GEMMA_PROMPT = GEMMA_HEAD + " Please translate the following Japanese text into English:\n\n\n" + GEMMA_TAIL
+# The same request with the bubbles around it as context, which settles who is speaking and what is meant.
+# Tried against a marked window of all the lines: TranslateGemma kept to the one text this way in 12 of 12
+# test bubbles, and translated every line of the window the other way.
+GEMMA_CONTEXT_PROMPT = (GEMMA_HEAD + " The text is speech from a manga.{context}\n"
+                        "Please translate only the following Japanese text into English:\n\n\n" + GEMMA_TAIL)
+MAX_CONTEXT = 3  # lines on each side
 CAT_PROMPT = "<|user|>Translate the following Japanese text into English.\n\n{text}</s><|assistant|>"
 
 MODELS = {
@@ -69,6 +81,7 @@ MODELS = {
         "file": "translategemma-4b-it-Q4_K_M.gguf",
         "ollama": "hf.co/bullerwins/translategemma-4b-it-GGUF:Q4_K_M",
         "prompt": GEMMA_PROMPT,
+        "context_prompt": GEMMA_CONTEXT_PROMPT,
         "stop": ["<end_of_turn>"],
         "penalties": (1.0, 1.15),  # a penalty bends faithful translations; only the retry uses one
     },
@@ -118,6 +131,42 @@ def apply_glossary(text: str, glossary: dict[str, str]) -> str:
     return text
 
 
+def clean_context(context, glossary: dict[str, str]) -> dict | None:
+    """The nearest MAX_CONTEXT lines on each side, with known names written in; None when there are none."""
+    if not isinstance(context, dict):
+        return None
+    def side(key, nearest_last):
+        lines = [str(line).strip()[:MAX_CHARS] for line in (context.get(key) or []) if isinstance(line, str) and line.strip()]
+        lines = lines[-MAX_CONTEXT:] if nearest_last else lines[:MAX_CONTEXT]
+        return [apply_glossary(line, glossary) for line in lines]
+    before, after = side("before", True), side("after", False)
+    return {"before": before, "after": after} if before or after else None
+
+
+def format_context(context: dict) -> str:
+    out = ""
+    if context.get("before"):
+        out += ("\nThe manga dialogue just before it (context only, do not translate):\n"
+                + "\n".join(f"「{line}」" for line in context["before"]))
+    if context.get("after"):
+        out += ("\nThe dialogue just after it (context only, do not translate):\n"
+                + "\n".join(f"「{line}」" for line in context["after"]))
+    return out
+
+
+def build_prompt(model: dict, text: str, context: dict | None = None) -> str:
+    """The model's prompt for one text; with context when the model has a context prompt."""
+    if context and model.get("context_prompt"):
+        return model["context_prompt"].format(text=text, context=format_context(context))
+    return model["prompt"].format(text=text)
+
+
+def context_leaked(source: str, english: str, lines: int) -> bool:
+    """A context answer that took in more than its own text: more lines than asked for, or far longer than a
+    translation of the source alone (plain translations ran up to ~6 characters per Japanese character)."""
+    return len(english.split("\n")) > lines or len(english) > 6 * len(source) + 40
+
+
 def max_tokens_for(text: str) -> int:
     """Generous for real sentences, tight enough that a runaway loop ends quickly."""
     return min(256, 16 + len(text) * 4)
@@ -159,8 +208,8 @@ def clean(english: str) -> str:
 
 
 class Translator:
-    """`generate(japanese, max_tokens, repeat_penalty) -> str` runs the model (swappable for tests); the
-    backend wraps the text in the model's prompt."""
+    """`generate(japanese, max_tokens, repeat_penalty[, context]) -> str` runs the model (swappable for tests);
+    the backend wraps the text in the model's prompt, with the context when one is given."""
 
     def __init__(self, generate, penalties=(1.15, 1.35)):
         self.generate = generate
@@ -168,15 +217,16 @@ class Translator:
         self.cache: dict[str, str] = {}
         self.lock = threading.Lock()
 
-    def translate(self, text: str, glossary: dict[str, str]) -> dict:
+    def translate(self, text: str, glossary: dict[str, str], context: dict | None = None) -> dict:
         """One bubble, or one sentence over several bubbles as lines. Lines come back one for one: if the
-        model merges or splits them, each line is translated on its own instead."""
+        model merges or splits them, each line is translated on its own instead. `context` holds the
+        bubbles before and after, as hints only."""
         lines = [line.strip() for line in text.split("\n") if line.strip()]
         if len(lines) < 2:
-            return self.translate_one(" ".join(lines), glossary)
+            return self.translate_one(" ".join(lines), glossary, context)
         # Each bubble as its own quoted line: TranslateGemma kept 8 of 8 test sentences line for line
         # this way, against 5 of 8 with bare lines (numbered lines also held, but read like a list).
-        whole = self.translate_one("\n".join(f"「{line}」" for line in lines), glossary)
+        whole = self.translate_one("\n".join(f"「{line}」" for line in lines), glossary, context, lines=len(lines))
         if whole["ok"] and len(whole["text"].split("\n")) == len(lines):
             return whole
         parts = [self.translate_one(line, glossary) for line in lines]
@@ -184,25 +234,46 @@ class Translator:
             return {"text": "", "ok": False, "reason": parts[0].get("reason", "empty")}
         return {"text": "\n".join(p["text"] for p in parts), "ok": True}
 
-    def translate_one(self, text: str, glossary: dict[str, str]) -> dict:
+    def translate_one(self, text: str, glossary: dict[str, str], context: dict | None = None, lines: int = 1) -> dict:
         source = apply_glossary(text.strip(), glossary)
+        context = clean_context(context, glossary)
+        if context:
+            key = "\x00".join([source, "\x01".join(context["before"]), "\x01".join(context["after"])])
+            if key in self.cache:
+                return {"text": self.cache[key], "ok": True, "cached": True}
+            english, reason = self.run(source, context)
+            if english is not None and not context_leaked(source, english, lines):
+                self.cache[key] = english
+                return {"text": english, "ok": True}
+            if reason == "model error":
+                return {"text": "", "ok": False, "reason": reason}
+            # The context answer failed or took in other lines: translate the text on its own instead.
         if source in self.cache:
             return {"text": self.cache[source], "ok": True, "cached": True}
+        english, reason = self.run(source)
+        if english is None:
+            return {"text": "", "ok": False, "reason": reason}
+        self.cache[source] = english
+        return {"text": english, "ok": True}
+
+    def run(self, source: str, context: dict | None = None) -> tuple[str | None, str | None]:
+        """(translation, None), or (None, why not)."""
         reason = "empty"
         for penalty in self.penalties:
             try:
                 with self.lock:
-                    english = clean(self.generate(source, max_tokens_for(source), penalty))
+                    raw = (self.generate(source, max_tokens_for(source), penalty, context) if context
+                           else self.generate(source, max_tokens_for(source), penalty))
+                english = clean(raw)
             except Exception as error:  # e.g. Ollama was closed: fail this text, keep serving the rest
                 print(f"Translation failed: {describe(error)}", flush=True)
-                return {"text": "", "ok": False, "reason": "model error"}
+                return None, "model error"
             reason = check(source, english)
             if reason is None:
-                self.cache[source] = english
-                return {"text": english, "ok": True}
+                return english, None
             if reason not in RETRY_ON:  # retrying costs a whole generation; only a penalty-fixable fault is worth it
                 break
-        return {"text": "", "ok": False, "reason": reason}
+        return None, reason
 
 
 # ---------------------------------------------------------------- model download and loading
@@ -249,9 +320,9 @@ def load_model(path: Path, threads: int, model: dict):
 
     llm = Llama(model_path=str(path), n_ctx=N_CTX, n_threads=threads, n_gpu_layers=-1, verbose=False)
 
-    def generate(text: str, max_tokens: int, repeat_penalty: float) -> str:
+    def generate(text: str, max_tokens: int, repeat_penalty: float, context: dict | None = None) -> str:
         # Tokenized here so the prompt's control tokens count as such and BOS comes first.
-        tokens = llm.tokenize(model["prompt"].format(text=text).encode(), add_bos=True, special=True)
+        tokens = llm.tokenize(build_prompt(model, text, context).encode(), add_bos=True, special=True)
         out = llm.create_completion(tokens, max_tokens=max_tokens, temperature=0, repeat_penalty=repeat_penalty,
                                     stop=model["stop"])
         return out["choices"][0]["text"]
@@ -361,9 +432,9 @@ def ollama_backend(base: str, model: dict = MODELS[DEFAULT_MODEL], pull=True, la
             raise BackendError(f"Ollama could not download the model ({describe(error)}). Check the internet "
                                "connection; if Ollama is old, update it from https://ollama.com.") from None
 
-    def generate(text: str, max_tokens: int, repeat_penalty: float) -> str:
+    def generate(text: str, max_tokens: int, repeat_penalty: float, context: dict | None = None) -> str:
         out = json.loads(call("/api/generate", {
-            "model": name, "prompt": model["prompt"].format(text=text), "raw": True, "stream": False,
+            "model": name, "prompt": build_prompt(model, text, context), "raw": True, "stream": False,
             "keep_alive": "60m", "options": {"temperature": 0, "repeat_penalty": repeat_penalty, "num_ctx": N_CTX,
                                              "num_predict": max_tokens, "stop": model["stop"]},
         }, timeout=120))
@@ -453,6 +524,7 @@ def make_handler(state: dict):
         def do_GET(self):
             if self.path.rstrip("/") in ("", "/health"):
                 self._json(200, {"ok": True, "name": NAME, "api": API_VERSION, "model": state["model"]["name"],
+                                 "context": bool(state["model"].get("context_prompt")),
                                  "ready": state.get("translator") is not None, "backend": state.get("backend"),
                                  "speed": state.get("speed"), "error": state.get("error")})
             else:
@@ -479,7 +551,9 @@ def make_handler(state: dict):
             results = []
             for item in items:
                 text = str(item.get("text", ""))[:MAX_CHARS]
-                out = translator.translate(text, glossary) if text.strip() else {"text": "", "ok": False, "reason": "empty"}
+                context = item.get("context") if isinstance(item.get("context"), dict) else None
+                out = (translator.translate(text, glossary, context) if text.strip()
+                       else {"text": "", "ok": False, "reason": "empty"})
                 results.append({"id": item.get("id"), **out})
             self._json(200, {"results": results, "ms": round((time.time() - start) * 1000)})
 
