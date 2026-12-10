@@ -161,7 +161,7 @@ Open the extension's Options page → select **Local Server** → confirm the UR
 
 ## Daily usage
 
-1. Open any manga page — MangaDex, rawkuma, syosetu, etc.
+1. Open a manga page, for example on MangaDex or syosetu.
 2. Click the **Manga Translator Pro** icon in your toolbar.
 3. Click **Translate page** in the popup.
 4. English overlays appear on the detected bubbles.

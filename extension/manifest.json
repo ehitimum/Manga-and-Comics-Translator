@@ -18,8 +18,6 @@
     "http://127.0.0.1/*",
     "https://mangadex.org/*",
     "https://*.mangadex.org/*",
-    "https://rawkuma.com/*",
-    "https://*.rawkuma.com/*",
     "https://syosetu.com/*",
     "https://*.syosetu.com/*"
   ],
