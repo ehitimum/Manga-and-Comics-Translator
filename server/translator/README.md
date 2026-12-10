@@ -26,6 +26,19 @@ You need [Python 3.10 or newer](https://www.python.org/downloads/). On Windows, 
 
 The first run creates a Python environment and downloads the model, then prints **Ready**. Leave the window open while you read. Press Ctrl+C to stop.
 
+### Or from a small window
+
+Double-click **`Translation Server.pyw`**. It opens a window with **Start** and **Stop** and no console:
+
+- A light shows whether the server is stopped, starting or running, and which model and backend it uses. Below it, the server's messages appear as they come.
+- Choose the model there: TranslateGemma, or the smaller CAT-Translate.
+- Tick **Start the server when this window opens** to have it start by itself.
+- **Add desktop shortcut** puts an icon on your desktop that opens the window.
+- **Stop** also stops a server started from `start.ps1` or another window. It asks Ollama to drop the model from memory at once, rather than after its usual five idle minutes.
+- Closing the window stops the server it started.
+
+The first start sets up the Python environment, as `start.ps1` does. The window needs Python's tkinter, which the python.org installer includes.
+
 ### If llama.cpp can't run on your PC
 
 The server checks llama.cpp in a separate process before using it. On Windows this check often fails:

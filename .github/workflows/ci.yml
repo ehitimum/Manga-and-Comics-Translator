@@ -18,7 +18,7 @@ jobs:
       - run: npm run lint
       - run: npm test
       - name: Translation server tests (no model needed)
-        run: python3 -m unittest -v test_translator_server
+        run: python3 -m unittest -v test_translator_server test_server_window
         working-directory: server/translator
       - run: npm run build
       - name: Japanese font and Chromium for the end-to-end checks
