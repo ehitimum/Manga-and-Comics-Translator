@@ -403,14 +403,20 @@ async function pipelineSuite(x, port) {
 // A slow translation server (as on a PC without a graphics card) must never hold the page up: the page
 // finishes with the quick translations, and the server's replace them as they arrive. No model needed.
 async function slowServerSuite(x, port) {
-  const seen = [], contexts = [];
-  const json = (res, body) => res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(body));
+  const seen = [], contexts = [], names = [], glossaries = [];
+  const json =(res, body) => res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(body));
   const srv = http.createServer((req, res) => {
     if (req.url === '/health') return json(res, { ok: true, name: 'mtp-translator', ready: true, model: 'slow test server' });
     let body = '';
     req.on('data', c => { body += c; });
     req.on('end', () => {
-      const { items } = JSON.parse(body);
+      const { items, glossary } = JSON.parse(body);
+      // A name the page calls with an honorific goes first, alone and with 様, so it is learned for the series.
+      if (items.every(i => /^[ァ-ヺー]+様$/.test(i.text))) {
+        names.push(...items.map(i => i.text));
+        return json(res, { results: items.map(i => ({ id: i.id, ok: true, text: 'Mr. Takeru' })) });
+      }
+      glossaries.push(glossary || {});
       seen.push(...items.map(i => i.text));
       contexts.push(...items.map(i => ({ text: i.text, context: i.context || null })));
       // Like a small model at its worst: given context, the last bubble is answered with the sentence before it.
@@ -436,6 +442,11 @@ async function slowServerSuite(x, port) {
     check("the server's translations replace the quick ones as they arrive", state.items === 4 && state.debug.every(d => d.text.startsWith('SLOW')),
       JSON.stringify(state.debug.map(d => d.text)));
     check('a sentence over three bubbles reaches the server as three lines', seen.some(t => t.split('\n').length === 3), JSON.stringify(seen));
+    // タケル君 is called by name: it is asked about once, and every sentence after it goes with the learned spelling.
+    const stored = await x.sw.evaluate(async () => Object.fromEntries(Object.entries(await chrome.storage.local.get(null)).filter(([k]) => k.startsWith('glossary:'))));
+    check('a name called with an honorific is learned once for the series and used from then on',
+      names.length === 1 && names[0] === 'タケル様' && glossaries.length > 0 && glossaries.every(g => g['タケル'] === 'Takeru') &&
+      JSON.stringify(Object.values(stored)) === JSON.stringify([{ 'タケル': 'Takeru' }]), JSON.stringify({ names, glossaries, stored }));
     // The page's other bubble goes with the three-line sentence before it as context, and the other way round.
     const after = contexts.find(c => c.text.startsWith('タケル')), first = contexts.find(c => c.text.split('\n').length === 3);
     check('each sentence reaches the server with the bubbles around it as context',
@@ -456,6 +467,8 @@ async function slowServerSuite(x, port) {
   } finally {
     srv.close();
     await x.set({ translatorServer: false, translatorServerUrl: 'http://127.0.0.1:8687' });
+    // The learned name belongs to this test: the next suite starts with none.
+    await x.sw.evaluate(async () => chrome.storage.local.remove(Object.keys(await chrome.storage.local.get(null)).filter(k => k.startsWith('glossary:'))));
   }
 }
 

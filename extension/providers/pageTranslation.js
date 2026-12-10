@@ -84,6 +84,8 @@ export function serverTranslator(url, glossary = {}) {
     kind: 'server',
     // Remembered translations belong to this server and name list: another model or a changed name must not reuse them.
     cacheKey: `server|${url}|${JSON.stringify(glossary)}`,
+    // The same server with another name list (an empty one to ask about names, a longer one once names are learned).
+    withGlossary: other => serverTranslator(url, other),
     // Returns one translation per text, or null where the server rejected its own output. contexts[i], if
     // given, is { before: [...], after: [...] }: the bubbles around text i, sent as hints (servers before API 3
     // ignore them).
