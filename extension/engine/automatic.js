@@ -5,7 +5,7 @@ import { LRU, readingOrder } from './geometry.js';
 import { chooseTranslators, getTranslator, translationQueue } from '../providers/pageTranslation.js';
 import * as accurate from './accurate.js';
 
-export const ENGINE_VERSION = 'e7';
+export const ENGINE_VERSION = 'e8';
 const pool = new OcrPool();
 const crops = new LRU(500);            // crop hash -> { text, confidence } (OCR result)
 const translations = new LRU(1000);    // Japanese text -> English

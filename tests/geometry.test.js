@@ -75,3 +75,39 @@ test('eroding the light tone seals a 1-pixel gap in an outline', () => {
   assert.equal(out[2 * w + 1], 1, 'interior kept');
   assert.equal(mask[2 * w + 3], 1, 'input untouched');
 });
+
+// Row spans of a filled shape, as detectInTile keeps them: [x0, x1] per row, -1 where the row is empty.
+const shapeSpans = (rows, left) => {
+  const spans = new Int32Array(rows.length * 2).fill(-1);
+  rows.forEach((r, i) => { if (r) { spans[i * 2] = left + r[0]; spans[i * 2 + 1] = left + r[1]; } });
+  return spans;
+};
+const ellipseRows = (w, h) => Array.from({ length: h }, (_, r) => {
+  const y = (r + 0.5 - h / 2) / (h / 2), half = (w / 2) * Math.sqrt(Math.max(0, 1 - y * y));
+  return [Math.round(w / 2 - half), Math.max(Math.round(w / 2 - half), Math.round(w / 2 + half) - 1)];
+});
+
+test('a bubble outline follows its shape, as fractions of its box', () => {
+  const pts = g.outlineFromSpans(shapeSpans(ellipseRows(200, 140), 37), 140, 37, 200);
+  assert.ok(pts.length >= 8 && pts.length <= 24, `${pts.length} points`);
+  for (const [x, y] of pts) {
+    const r = Math.hypot((x - 0.5) / 0.5, (y - 0.5) / 0.5);
+    assert.ok(Math.abs(r - 1) < 0.1, `point ${x},${y} is ${r.toFixed(2)} radii out`);
+  }
+  assert.equal(g.outlineFromSpans(shapeSpans([], 0), 0, 0, 10).length, 0);
+  // A box whose bottom row is a little narrower: the corner is not cut off (the last word's full stop sits there).
+  const box = g.outlineFromSpans(shapeSpans([...Array.from({ length: 99 }, () => [0, 99]), [3, 96]], 0), 100, 0, 100);
+  assert.deepEqual(box.filter(([, y]) => y === 1).map(([x]) => x).sort(), [0, 1]);
+});
+
+test('the text area is the largest rectangle inside the shape', () => {
+  const near = (a, b, d = 0.04) => Math.abs(a - b) <= d;
+  const e = g.innerRect(shapeSpans(ellipseRows(200, 140), 37), 140, 37, 200);
+  assert.ok(near(e.w, 0.707, 0.06) && near(e.h, 0.707, 0.06), JSON.stringify(e));
+  assert.ok(near(e.x + e.w / 2, 0.5) && near(e.y + e.h / 2, 0.5), JSON.stringify(e));
+  // A tail below the body: the text area stays in the body.
+  const tail = [...ellipseRows(200, 160), ...Array.from({ length: 40 }, () => [90, 110])];
+  const t = g.innerRect(shapeSpans(tail, 0), 200, 0, 200);
+  assert.ok(t.y + t.h <= 160 / 200 + 0.01 && t.w > 0.6, JSON.stringify(t));
+  assert.deepEqual(g.innerRect(shapeSpans(Array.from({ length: 50 }, () => [0, 99]), 5), 50, 5, 100), { x: 0, y: 0, w: 1, h: 1 });
+});

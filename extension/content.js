@@ -128,15 +128,20 @@
     }
     return out;
   }
-  function anchorFor(box, anchors) {
+  // `box` is in viewport px at the time of the capture; `anchors` were measured then too. Without one, the element
+  // is found in the page as it is now: `shift` is how far the window has scrolled since the capture, so a result
+  // that arrives after a scroll is still pinned to the art it was read from.
+  function anchorFor(box, anchors, shift = { x: 0, y: 0 }) {
     const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
     const inside = anchors.filter(a => cx >= a.rect.left && cx <= a.rect.right && cy >= a.rect.top && cy <= a.rect.bottom && a.el.isConnected)
       .sort((a, b) => a.rect.width * a.rect.height - b.rect.width * b.rect.height);
     if (inside.length) return inside[0];
-    const stack = document.elementsFromPoint(Math.min(innerWidth - 1, Math.max(0, cx)), Math.min(innerHeight - 1, Math.max(0, cy)))
+    const px = cx - shift.x, py = cy - shift.y;
+    const stack = document.elementsFromPoint(Math.min(innerWidth - 1, Math.max(0, px)), Math.min(innerHeight - 1, Math.max(0, py)))
       .filter(el => el !== host && el !== document.documentElement && el !== document.body);
     const el = stack.find(e => contentTags.test(e.localName)) || stack[0] || document.documentElement;
-    return { el, rect: el.getBoundingClientRect() };
+    const r = el.getBoundingClientRect();
+    return { el, rect: { left: r.left + shift.x, top: r.top + shift.y, right: r.right + shift.x, bottom: r.bottom + shift.y, width: r.width, height: r.height } };
   }
   const relTo = (box, rect) => ({ x: (box.x - rect.left) / rect.width, y: (box.y - rect.top) / rect.height, w: box.w / rect.width, h: box.h / rect.height });
 
@@ -224,7 +229,7 @@
       return;
     }
     req.drawn.add(key);
-    const a = anchorFor(box, req.anchors);
+    const a = anchorFor(box, req.anchors, { x: scrollX - (req.scrollX ?? scrollX), y: scrollY - (req.scrollY ?? scrollY) });
     if (isTop && a.el.localName === 'iframe' && a.el.src) {
       const frameBox = { x: box.x - a.rect.left - a.el.clientLeft, y: box.y - a.rect.top - a.el.clientTop, w: box.w, h: box.h };
       const ok = await chrome.runtime.sendMessage({ action: 'draw_in_frame', src: a.el.src, box: frameBox, result: r, key }).catch(() => null);
@@ -327,7 +332,7 @@
           const r = b.getBoundingClientRect();
           return { id, x: r.x * dpr, y: r.y * dpr, w: r.width * dpr, h: r.height * dpr, text: b.dataset.translation, shape: 'ellipse', automatic: true };
         });
-        req.anchors = snapshotAnchors();
+        req.anchors = snapshotAnchors(); req.scrollX = scrollX; req.scrollY = scrollY;
         for (const r of results) await drawCaptureResult(r, req);
         showToast(`Translated ${results.length} text regions.`);
         return;
@@ -350,7 +355,7 @@
         for (const i of partials) i.el.style.visibility = 'hidden';
         // Let removed or hidden overlays leave the screen before Chrome grabs the frame.
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-        req.anchors = snapshotAnchors();
+        req.anchors = snapshotAnchors(); req.scrollX = scrollX; req.scrollY = scrollY;
         const res = await chrome.runtime.sendMessage({ action: 'capture_and_translate', requestId: req.requestId, dpr, exclude: zones.map(z => toImagePx(z, dpr)) })
           .finally(() => { for (const i of partials) i.el.style.visibility = ''; });
         if (res?.error === 'busy') { pendingAuto = true; return; }
