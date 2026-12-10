@@ -186,3 +186,51 @@ export function erodeTone(mask, width, height, tone = 1) {
   }
   return out;
 }
+
+// ---- a bubble's real shape, for its overlay. `spans` holds [x0, x1] per row of the candidate (-1 where a row is
+// empty), in the detection tile's pixels; the candidate's box starts at column `left` and is `sw` wide, `sh` tall.
+// Both functions answer in fractions of that box, so the overlay can scale them to any zoom.
+const rowsOf = (spans, sh) => {
+  const rows = [];
+  for (let r = 0; r < sh; r++) if (spans[r * 2] >= 0) rows.push({ r, x0: spans[r * 2], x1: spans[r * 2 + 1] + 1 });
+  return rows;
+};
+const frac = v => Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000;
+
+// The outline as at most `maxPoints` points, clockwise from the top left: the left edge going down, the right
+// edge coming up. Each point takes the widest row of the band it stands for, so the straight lines between points
+// never cut into the bubble (a box's corner, where the last word's full stop sits). Empty when there are no rows.
+export function outlineFromSpans(spans, sh, left, sw, maxPoints = 24) {
+  const rows = rowsOf(spans, sh);
+  if (!rows.length || !sw || !sh) return [];
+  const n = Math.max(2, Math.min(rows.length, Math.floor(maxPoints / 2)));
+  const at = Array.from({ length: n }, (_, i) => Math.round((i * (rows.length - 1)) / (n - 1)));
+  const points = at.map((p, i) => {
+    const band = rows.slice(i ? Math.floor((at[i - 1] + p) / 2) : 0, i < n - 1 ? Math.ceil((p + at[i + 1]) / 2) + 1 : rows.length);
+    const y = (i === 0 ? rows[p].r : i === n - 1 ? rows[p].r + 1 : rows[p].r + 0.5) / sh;
+    return { y: frac(y), x0: frac((Math.min(...band.map(b => b.x0)) - left) / sw), x1: frac((Math.max(...band.map(b => b.x1)) - left) / sw) };
+  });
+  return [...points.map(q => [q.x0, q.y]), ...points.reverse().map(q => [q.x1, q.y])];
+}
+
+// The largest axis-aligned rectangle inside the shape: where the overlay's text goes. Rows are sampled (about
+// 64 of them), so a large bubble costs the same as a small one.
+export function innerRect(spans, sh, left, sw) {
+  const rows = rowsOf(spans, sh);
+  if (!rows.length || !sw || !sh) return { x: 0, y: 0, w: 1, h: 1 };
+  const step = Math.max(1, Math.round(rows.length / 64));
+  const sample = rows.filter((_, i) => i % step === 0 || i === rows.length - 1);
+  let best = { area: -1 };
+  for (let i = 0; i < sample.length; i++) {
+    let x0 = -Infinity, x1 = Infinity;
+    for (let j = i; j < sample.length; j++) {
+      if (j > i && sample[j].r - sample[j - 1].r > step) break; // a gap: the shape is not one piece here
+      x0 = Math.max(x0, sample[j].x0); x1 = Math.min(x1, sample[j].x1);
+      if (x1 <= x0) break;
+      const top = sample[i].r, bottom = sample[j].r + 1;
+      const area = (x1 - x0) * (bottom - top);
+      if (area > best.area) best = { area, x0, x1, top, bottom };
+    }
+  }
+  return { x: frac((best.x0 - left) / sw), y: frac(best.top / sh), w: frac((best.x1 - best.x0) / sw), h: frac((best.bottom - best.top) / sh) };
+}

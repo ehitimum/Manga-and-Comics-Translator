@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Toggle, TextField } from './ui';
 import { ConnectionTester } from './ConnectionTester';
 
@@ -90,8 +90,94 @@ macOS/Linux:  server/translator/start.sh`}</pre>
               placeholder={'タケル = Takeru\nユイ = Yui'}
             />
           </label>
+          <LearnedNames />
         </>
       )}
+    </div>
+  );
+}
+
+// Names the engine learned per series, stored by the background under "glossary:<series>" as { japanese: english }.
+// A line the user deletes stays stored with an empty English: not used, and not learned again.
+const SERIES_PREFIX = 'glossary:';
+type Names = Record<string, string>;
+const namesToText = (names: Names) => Object.entries(names).map(([ja, en]) => `${ja} = ${en}`).join('\n');
+function textToNames(text: string, before: Names): Names {
+  const out: Names = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*([^=#\s][^=#]*?)\s*=\s*(.*?)\s*$/);
+    if (m) out[m[1]] = m[2];
+  }
+  for (const ja of Object.keys(before)) if (!(ja in out)) out[ja] = '';
+  return out;
+}
+const sameNames = (a: Names, b: Names) => namesToText(a) === namesToText(b);
+
+function LearnedNames() {
+  const [names, setNames] = useState<Record<string, Names>>({});
+  const [texts, setTexts] = useState<Record<string, string>>({});
+  useEffect(() => {
+    // Keep what the user is typing unless the stored names really changed (the background learned one).
+    const take = (series: string, value: Names | undefined) => {
+      setNames((prev) => {
+        const next = { ...prev };
+        if (value) next[series] = value; else delete next[series];
+        return next;
+      });
+      setTexts((prev) => {
+        const next = { ...prev };
+        if (!value) delete next[series];
+        else if (prev[series] === undefined || !sameNames(textToNames(prev[series], value), value)) next[series] = namesToText(value);
+        return next;
+      });
+    };
+    chrome.storage.local.get(null).then((all) => {
+      for (const [key, value] of Object.entries(all)) if (key.startsWith(SERIES_PREFIX)) take(key.slice(SERIES_PREFIX.length), value as Names);
+    });
+    const handler = (changes: Record<string, chrome.storage.StorageChange>, area: chrome.storage.AreaName) => {
+      if (area !== 'local') return;
+      for (const [key, change] of Object.entries(changes)) if (key.startsWith(SERIES_PREFIX)) take(key.slice(SERIES_PREFIX.length), change.newValue as Names | undefined);
+    };
+    chrome.storage.onChanged.addListener(handler);
+    return () => chrome.storage.onChanged.removeListener(handler);
+  }, []);
+
+  const edit = (series: string, text: string) => {
+    setTexts((prev) => ({ ...prev, [series]: text }));
+    chrome.storage.local.set({ [SERIES_PREFIX + series]: textToNames(text, names[series] || {}) });
+  };
+  const all = Object.keys(names).sort();
+  if (!all.length) {
+    return <p className="text-xs text-[var(--color-muted)]">Names called with an honorific, e.g. シンジー様, are learned per series as you read and listed here.</p>;
+  }
+  return (
+    <div>
+      <p className="text-sm font-medium text-[var(--color-text)]">Learned names</p>
+      <span id="learned-names-help" className="mt-0.5 block text-xs text-[var(--color-muted)]">
+        Learned as you read, so a name is spelled the same on every page of a series. Correct one here; clear its English to stop using it. Names and terms win over these. Remove forgets a series: its names are learned again as you read.
+      </span>
+      <ul className="mt-2 space-y-4">
+        {all.map((series, i) => (
+          <li key={series}>
+            <div className="flex items-center justify-between text-sm">
+              <label htmlFor={`learned-names-${i}`} className="min-w-0 break-all font-mono text-[var(--color-text)]">{series}</label>
+              <button
+                className="text-xs text-[var(--color-muted)] hover:text-[var(--color-text)]"
+                onClick={() => chrome.storage.local.remove(SERIES_PREFIX + series)}
+              >
+                Remove
+              </button>
+            </div>
+            <textarea
+              id={`learned-names-${i}`}
+              aria-describedby="learned-names-help"
+              className="mt-2 h-28 w-full rounded border border-[var(--color-border)] bg-[var(--color-bg)] p-2 font-mono text-sm"
+              value={texts[series] ?? ''}
+              onChange={(e) => edit(series, e.target.value)}
+            />
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

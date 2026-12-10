@@ -1,4 +1,4 @@
-import { dropContainers, erodeTone, intersection, shapeCover, smooth, spanAt, glyphScale, hashBytes, orientationFromInk, rubyRuns, runsWithPositions, shapeOf } from './geometry.js';
+import { dropContainers, erodeTone, glyphScale, hashBytes, innerRect, intersection, orientationFromInk, outlineFromSpans, rubyRuns, runsWithPositions, shapeCover, shapeOf, smooth, spanAt } from './geometry.js';
 
 const lum = (d, i) => (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
 
@@ -170,7 +170,8 @@ export function bubbleCrop(source, b, { pad = 16, minInk = 0.004 } = {}) {
   return {
     canvas: out, scale: k, originX: X - pad, originY: Y - pad, vertical, ink: ink / (W * H),
     hash: hashBytes(bytes),
-    bubble: { x: X, y: Y, w: W, h: H, dark: b.dark, shape: b.shape, partial: b.partial || undefined },
+    bubble: { x: X, y: Y, w: W, h: H, dark: b.dark, shape: b.shape, partial: b.partial || undefined,
+      outline: outlineFromSpans(b.spans, b.sh, b.left, b.sw), inner: innerRect(b.spans, b.sh, b.left, b.sw) },
     furigana: ruby.length, runs: runs.map(r => r.len),
   };
 }

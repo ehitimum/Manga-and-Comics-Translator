@@ -74,6 +74,7 @@ If the server is off, the extension falls back to Chrome's translator by itself.
 
 - **Whole sentences:** a sentence split across bubbles (「お兄ちゃんのせいで」「私の人生は始まっちゃったの、」…) is sent as one text with a line per bubble. The model sees the whole sentence, and each line goes back to its own bubble. If the model merges the lines, those bubbles are translated one by one instead, so text never lands in the wrong bubble.
 - **Names:** names are written in from your list before translation, so they come out exactly as you wrote them.
+- **Names per series:** a katakana name the page calls with an honorific (シンジー様, コバンさん) is learned once for the series and spelled the same way on every later page. The server's own spelling is kept only if it sounds like the katakana ("Alexia" for アレクシア); otherwise the name is romanised ("Koban" rather than "Cow" for コバン). 師匠 is always "Master". Learned names are listed under **Learned names**, one list per series: correct a spelling there, or clear its English to stop using it. Your own **Names and terms** win over learned ones. A word on its own (ネクタイ, ナイト) is never learned, so a name the pages never call with an honorific is not learned either.
 - **Safety checks:**
   - repeated phrases are blocked;
   - output length is capped;
