@@ -15,8 +15,58 @@ export const contains = (outer, inner) => outer !== inner &&
   inner.x >= outer.x && inner.y >= outer.y &&
   inner.x + inner.w <= outer.x + outer.w && inner.y + inner.h <= outer.y + outer.h;
 
-// Background regions (sky, screentone gaps) enclose real bubbles; bubbles rarely contain bubbles.
-export const dropContainers = boxes => boxes.filter(b => !boxes.some(o => contains(b, o)));
+// Where a candidate's shape lies on page row `y`: [x0, x1] in page pixels, or null. A candidate keeps the
+// left and right ends of its interior on each row (`spans`, in its detection tile's scaled pixels); a plain
+// box without spans is its own shape.
+export function spanAt(b, y) {
+  if (!b.spans) return y >= b.y && y < b.y + b.h ? [b.x, b.x + b.w] : null;
+  const r = Math.floor((y - (b.oy || 0)) * b.scale) - b.top;
+  if (r < 0 || r >= b.sh || b.spans[r * 2] < 0) return null;
+  return [(b.ox || 0) + b.spans[r * 2] / b.scale, (b.ox || 0) + (b.spans[r * 2 + 1] + 1) / b.scale];
+}
+
+// Share of `inner`'s shape that lies within `outer`'s, sampled over its rows (0–1). A background region
+// surrounds a bubble on every row; a patch that only sits in a corner of a bubble's box is outside its shape.
+export function shapeCover(outer, inner, samples = 24) {
+  let total = 0, inside = 0;
+  for (let i = 0; i < samples; i++) {
+    const y = inner.y + ((i + 0.5) * inner.h) / samples, s = spanAt(inner, y);
+    if (!s) continue;
+    const o = spanAt(outer, y);
+    total += s[1] - s[0];
+    if (o) inside += Math.max(0, Math.min(o[1], s[1]) - Math.max(o[0], s[0]));
+  }
+  return total ? inside / total : 0;
+}
+
+// How much a shape's left and right edges jump from row to row (detection pixels per row). A bubble's
+// outline is smooth (about 1, a spiky one under 2); the gap between the glyphs of a text, or a patch of
+// art, is ragged (3 or more).
+export function roughness(b) {
+  if (!b.spans) return 0;
+  let sum = 0, n = 0;
+  for (let r = 1; r < b.sh; r++) {
+    const a = r * 2, p = a - 2;
+    if (b.spans[a] < 0 || b.spans[p] < 0) continue;
+    sum += Math.abs(b.spans[a] - b.spans[p]) + Math.abs(b.spans[a + 1] - b.spans[p + 1]);
+    n++;
+  }
+  return n ? sum / n : 0;
+}
+export const smooth = b => roughness(b) <= 2.5;
+
+// Candidates that lie one inside another. A background region (sky, a white floor, screentone gaps) that
+// surrounds a bubble is dropped. But a light gap between the glyphs of a text, inside a bubble, is not a
+// bubble: it is dropped and the bubble kept. A candidate that only sits in a corner of another's box,
+// outside its shape, is a different region and both stay.
+export function dropContainers(boxes) {
+  const drop = new Set();
+  for (const outer of boxes) for (const inner of boxes) {
+    if (!contains(outer, inner) || shapeCover(outer, inner) < 0.9) continue;
+    drop.add(smooth(inner) ? outer : inner);
+  }
+  return boxes.filter(b => !drop.has(b));
+}
 
 // Skip candidates mostly covered by an exclusion zone (already translated, or our own UI).
 export const isExcluded = (box, zones = [], threshold = 0.3) => zones.some(z => coverage(box, z) > threshold);

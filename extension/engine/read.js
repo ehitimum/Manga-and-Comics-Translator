@@ -3,7 +3,7 @@
 // engine and the real-page benchmark (tests/real-pages) run exactly the same code.
 import { detectBubbles, bubbleCrop } from './bubbles.js';
 import { extractRegions, bubbleText, japaneseCount } from './regions.js';
-import { coverage, isExcluded, readingOrder } from './geometry.js';
+import { coverage, isExcluded, readingOrder, spanAt } from './geometry.js';
 
 // pool: an OcrPool. accurate: the accurate.js module when Accurate mode is on and installed, else null.
 // cache: optional LRU of crop hash -> read. stats/timings: counters and milliseconds per stage, filled in.
@@ -24,7 +24,7 @@ export async function readPage(source, {
   for (const candidate of candidates) {
     if (isExcluded(candidate, exclude)) continue;
     const crop = bubbleCrop(source, candidate);
-    if (crop) prepared.push({ ...crop, x: crop.bubble.x, y: crop.bubble.y, w: crop.bubble.w, h: crop.bubble.h });
+    if (crop) prepared.push({ ...crop, candidate, x: crop.bubble.x, y: crop.bubble.y, w: crop.bubble.w, h: crop.bubble.h });
   }
   const ordered = readingOrder(prepared);
   lap('crop');
@@ -38,7 +38,37 @@ export async function readPage(source, {
     lap('accurate');
   }
   const textBoxes = regions.filter(r => r.label === 'text_bubble' || r.label === 'text_free');
-  const hasText = box => textBoxes.some(t => coverage(t, box) > 0.5);
+  // A text box counts for a bubble when it lies in the bubble's own shape: not in a corner of its box outside the
+  // outline, and not inside another bubble it wraps round (a background region holds no text of its own).
+  const inShape = (b, x, y) => { const s = spanAt(b, y); return !!s && x >= s[0] && x <= s[1]; };
+  const inCandidate = (crop, t) => {
+    const x = t.x + t.w / 2, y = t.y + t.h / 2, c = crop.candidate;
+    return coverage(t, crop.bubble) > 0.5 && inShape(c, x, y) && !(c.holes || []).some(h => inShape(h, x, y));
+  };
+  const hasText = crop => textBoxes.some(t => inCandidate(crop, t));
+  // manga-ocr reads a 224×224 picture. A bubble is read from its own crop (masked, furigana removed). But when the
+  // detector sees two or more bubbles inside one candidate (touching bubbles found as one shape), the whole crop
+  // squeezed to that size comes out as invented words: each of those bubbles is read through its text box instead,
+  // and the texts are joined in reading order. Text boxes alone don't decide it: the detector often boxes one text
+  // twice, or boxes a sound effect inside a bubble.
+  const readAccurate = async crop => {
+    const bubbles = regions.filter(r => r.label === 'bubble' && inCandidate(crop, r));
+    const chosen = bubbles.length < 2 ? [] : readingOrder(bubbles).map(b => regions
+      .filter(t => t.label === 'text_bubble' && coverage(t, b) > 0.8 && inCandidate(crop, t))
+      .sort((p, q) => q.w * q.h - p.w * p.h)[0]).filter(Boolean);
+    // A weak extra "bubble" can hold part of another bubble's text: a box mostly inside a larger one is that text again.
+    const texts = chosen.filter((t, i) => chosen.indexOf(t) === i &&
+      !chosen.some(u => u !== t && u.w * u.h > t.w * t.h && coverage(t, u) > 0.5));
+    const parts = [];
+    for (const t of texts.length >= 2 ? texts : []) {
+      bump('accurateJobs');
+      const part = await accurate.readText(source, t).catch(() => null);
+      if (part && japaneseCount(part.text)) parts.push(part);
+    }
+    if (parts.length < 2) { bump('accurateJobs'); return accurate.readText(crop.canvas).catch(() => null); }
+    const length = parts.reduce((n, p) => n + p.text.length, 0);
+    return { text: parts.map(p => p.text).join(''), confidence: parts.reduce((n, p) => n + p.confidence * p.text.length, 0) / length };
+  };
 
   // Read every bubble (warm pool, crop cache), keeping reading order.
   if (ordered.length) status(`Reading ${ordered.length} bubble${ordered.length === 1 ? '' : 's'}…`);
@@ -50,10 +80,10 @@ export async function readPage(source, {
     bump('ocrJobs');
     const data = await pool.recognize(crop.canvas, crop.vertical);
     read = bubbleText(extractRegions(data, 55, { vertical: crop.vertical }), crop.vertical);
-    if (accurate && (!read || read.confidence < 60) && hasText(crop.bubble)) {
-      // manga-ocr reads stylised manga lettering far better; prefer it when Tesseract is unsure.
-      bump('accurateJobs');
-      const second = await accurate.readText(crop.canvas).catch(() => null);
+    // manga-ocr reads stylised manga lettering far better; prefer it unless Tesseract is sure. Tesseract's
+    // confidence is often 70–85 on a misread (剣 as 食, ナズノ as ママ), so below 90 it is not sure.
+    if (accurate && (!read || read.confidence < 90) && hasText(crop)) {
+      const second = await readAccurate(crop);
       if (second && japaneseCount(second.text)) read = second;
     }
     cache?.set(key, read);
@@ -62,8 +92,9 @@ export async function readPage(source, {
   lap('ocr');
   // In Accurate mode a "bubble" the detector sees no text in is a face, a shirt or a blank patch: Tesseract's
   // reading of it is debris.
-  const entries = ordered.map((crop, i) => ({ id: i, box: { ...crop.bubble }, read: reads[i] }))
-    .filter(e => e.read && japaneseCount(e.read.text) && (!accurate || hasText(e.box)));
+  const entries = ordered.map((crop, i) => ({ id: i, box: { ...crop.bubble }, read: reads[i], crop }))
+    .filter(e => e.read && japaneseCount(e.read.text) && (!accurate || hasText(e.crop)))
+    .map(({ crop, ...e }) => e);
 
   // Accurate mode: the learned detector finds what the heuristic missed — grey or textured bubbles,
   // narration and text drawn on the art — and manga-ocr reads each one.

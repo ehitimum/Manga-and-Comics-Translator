@@ -15,6 +15,45 @@ test('background regions that contain a bubble are dropped', () => {
   assert.deepEqual(g.dropContainers([sky, bubble, other]), [bubble, other]);
 });
 
+// A candidate as detectBubbles makes it (scale 1, one tile): `row(r)` gives the interior's [x0, x1] on row r.
+const shaped = (x, y, w, h, row) => {
+  const spans = new Int32Array(h * 2).fill(-1);
+  for (let r = 0; r < h; r++) { const s = row(r); if (s) { spans[r * 2] = s[0]; spans[r * 2 + 1] = s[1]; } }
+  return { x, y, w, h, spans, sh: h, top: y, left: x, sw: w, scale: 1 };
+};
+const ellipse = (x, y, w, h) => shaped(x, y, w, h, r => {
+  const t = (r + 0.5) / h * 2 - 1, half = (w / 2) * Math.sqrt(1 - t * t);
+  return [Math.round(x + w / 2 - half), Math.round(x + w / 2 + half) - 1];
+});
+
+test('a shape is read row by row', () => {
+  const e = ellipse(100, 50, 80, 120);
+  assert.deepEqual(g.spanAt(e, 110), [100, 180]);
+  assert.equal(g.spanAt(e, 20), null);
+  assert.deepEqual(g.spanAt({ x: 0, y: 0, w: 10, h: 10 }, 5), [0, 10]);
+  const patch = shaped(100, 50, 15, 15, () => [100, 114]); // in the ellipse's box, outside its outline
+  assert.ok(g.shapeCover(e, patch) < 0.2);
+  assert.equal(g.shapeCover(shaped(0, 0, 300, 300, () => [0, 299]), e), 1);
+  assert.ok(g.roughness(e) < 2);
+  assert.ok(g.roughness(shaped(0, 0, 40, 40, r => (r % 4 < 2 ? [0, 39] : [10, 25]))) > 2);
+});
+
+test('a patch in the corner of a bubble\'s box does not drop the bubble', () => {
+  const bubble = ellipse(100, 50, 80, 120), patch = shaped(100, 50, 15, 15, () => [100, 114]);
+  assert.deepEqual(g.dropContainers([bubble, patch]), [bubble, patch]);
+});
+
+test('a ragged gap between the glyphs inside a bubble is dropped, not the bubble', () => {
+  const bubble = ellipse(100, 50, 120, 200);
+  const gap = shaped(140, 120, 30, 40, r => (r % 6 < 3 ? [140, 169] : [148, 160]));
+  assert.deepEqual(g.dropContainers([bubble, gap]), [bubble]);
+});
+
+test('a background that surrounds a bubble is dropped', () => {
+  const bubble = ellipse(100, 50, 80, 120), floor = shaped(60, 20, 170, 190, () => [60, 229]);
+  assert.deepEqual(g.dropContainers([floor, bubble]), [bubble]);
+});
+
 test('orientation comes from the ink, defaulting to vertical', () => {
   assert.equal(g.orientationFromInk(180, 34), 'h');
   assert.equal(g.orientationFromInk(156, 216), 'v'); // wide 3-column vertical bubble
